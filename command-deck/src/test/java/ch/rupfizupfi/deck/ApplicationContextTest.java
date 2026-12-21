@@ -4,12 +4,15 @@ import ch.rupfizupfi.deck.api.services.TestRunnerService;
 import ch.rupfizupfi.deck.data.TestParameter;
 import ch.rupfizupfi.deck.data.TestResult;
 import ch.rupfizupfi.deck.data.TestType;
+import ch.rupfizupfi.deck.device.DeviceService;
 import ch.rupfizupfi.deck.device.HardwareModeInfo;
 import ch.rupfizupfi.deck.device.api.DriveProvider;
 import ch.rupfizupfi.deck.device.api.LoadCellStreamProvider;
+import ch.rupfizupfi.deck.device.frequencyinverter.FrequencyInverterDevice;
 import ch.rupfizupfi.deck.device.simulated.SimulatedDriveProvider;
 import ch.rupfizupfi.deck.device.simulated.SimulatedLoadCellStreamProvider;
 import ch.rupfizupfi.deck.rig.RigLimits;
+import ch.rupfizupfi.deck.testrunner.BootDeEnergizer;
 import ch.rupfizupfi.deck.testrunner.StartupRecoveryRunner;
 import ch.rupfizupfi.deck.testrunner.TestRunnerFactory;
 import ch.rupfizupfi.deck.testrunner.program.TestProgramFactory;
@@ -20,6 +23,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import tools.jackson.databind.ObjectMapper;
@@ -124,6 +128,35 @@ class ApplicationContextTest {
     void startupRecoveryRunnerIsABeanNotJustAClass() {
         // The unit tests construct it with `new`; only the context pins the @Component wiring.
         assertThat(context.getBean(StartupRecoveryRunner.class)).isNotNull();
+    }
+
+    @Test
+    void theDataSourceWaitsForTheBootDeEnergizer() {
+        // BL-249: Hikari's first connect, Flyway and the schema validation all come after the
+        // de-energize has started, so a database that is down or hung cannot hold it back.
+        var beanFactory = ((ConfigurableApplicationContext) context).getBeanFactory();
+        String[] dataSources = context.getBeanNamesForType(DataSource.class);
+        assertThat(dataSources).isNotEmpty();
+        for (String name : dataSources) {
+            assertThat(beanFactory.getBeanDefinition(name).getDependsOn())
+                    .as("DataSource bean '%s'", name)
+                    .contains("bootDeEnergizer");
+        }
+        assertThat(context.getBean("bootDeEnergizer")).isInstanceOf(BootDeEnergizer.class);
+    }
+
+    @Test
+    void mainHoldsAFailedBootForTheDeEnergize() {
+        // A boot that fails fast would end the JVM, and with it the daemon de-energize mid-stop.
+        assertThat(Application.application().getListeners())
+                .anyMatch(BootDeEnergizer.FailedBootHold.class::isInstance);
+    }
+
+    @Test
+    void theDeviceServiceSharesTheOneFrequencyInverterBean() {
+        // The de-energize and every run must reach the drive through the same reference count.
+        assertThat(context.getBean(DeviceService.class).getFrequencyInverter())
+                .isSameAs(context.getBean(FrequencyInverterDevice.class));
     }
 
     @Test

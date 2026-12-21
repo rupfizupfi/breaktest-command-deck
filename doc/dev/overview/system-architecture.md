@@ -22,7 +22,7 @@ flowchart TB
     AD["Lab Admin<br/>(USER+ADMIN role)"]:::actor
 
     subgraph SUT["Breaktest Command Deck (system)"]
-        SYS["Two Spring Boot deployments, two hosts<br/>cms in the cloud · deck on the tester<br/>one shared schema, one shared DB intended (OQ-61)"]
+        SYS["Two Spring Boot deployments, two hosts<br/>cms in the cloud · deck on the tester<br/>one shared schema, one shared cloud DB (OQ-61)"]
     end
 
     HW["Test bench<br/>(electric motor + load cell<br/>+ frequency inverter + relays)"]:::external
@@ -47,7 +47,7 @@ What's deployed, what runs where. **`cms` is deployed to a cloud host;
 Both use the `docker` Spring profile and both are meant to talk to the
 same cloud Postgres — see
 [`ops/docker-and-profiles.md`](../../ops/docker-and-profiles.md) for
-the topology and the one gap still open (OQ-61).
+the topology and what a dropped link does to a run (OQ-61).
 
 ```mermaid
 flowchart LR

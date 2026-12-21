@@ -82,7 +82,7 @@ No `src/main` class touches a vendor type. `ch.rupfizupfi.deck.device.api` decla
 `Drive`, `LoadCellStream`, the deck's own `Measurement` / `StreamFailure` records and
 a provider interface per device; the vendor adapters live in the driver plugin
 jars ([`driver-jars.md`](driver-jars.md)), so nothing in this repo imports
-`ch.rupfizupfi.dscusb` / `.usbmodbus`. Spring injects the providers into `DeviceService`, which passes them to both devices.
+`ch.rupfizupfi.dscusb` / `.usbmodbus`. Spring injects the drive provider into the `FrequencyInverterDevice` bean and the load cell's into `DeviceService`.
 
 Providers are **factories, not singletons**: a stopped `LoadCellStream` can never be
 restarted, and the safe-stop escalation opens a second drive handle mid-stop.
@@ -116,9 +116,9 @@ around each hold.
 
 `DeviceService`
 (`command-deck/.../device/DeviceService.java:13`) is `@Service @Scope("singleton")`.
-On construction it builds `FrequencyInverterDevice`, `LoadCellDevice` and
-`DeviceInfoBroadcaster` — passing each device its injected provider — and registers
-a `ForceBroadcaster` on the load cell so its data streams to `/topic/load-cell`.
+On construction it builds `LoadCellDevice` from its provider and `DeviceInfoBroadcaster`, takes the
+`FrequencyInverterDevice` bean (its own bean so the boot de-energize has it before the database is up),
+and registers a `ForceBroadcaster` on the load cell so its data streams to `/topic/load-cell`.
 
 `enableInfoBroadcasting()` connects both devices (all or nothing) and registers the
 `DeviceInfoBroadcaster`; `disableInfoBroadcasting()` reverses the steps. `DeviceInfoService`

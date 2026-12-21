@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -24,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -64,12 +66,13 @@ class TestRunnerThreadTest {
     @Test
     void aStartDuringTheBootDeEnergizeIsRefusedBeforeItTouchesAnything() {
         // H-13: a run started now would be de-energized mid-setup and hang at zero force.
-        BootDeEnergizeGate.begin();
+        BootDeEnergizeGate.begin(BootDeEnergizer.PURPOSE);
         runner.bootDeEnergizeWaitMs = 100;
 
         assertThatThrownBy(() -> runner.startThread(runnableDestructive()))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("bench is still initialising");
+                .hasMessageContaining("bench is still initialising, still pending after 100 ms: "
+                        + BootDeEnergizer.PURPOSE + ". ");
 
         assertThat(runner.isRunning()).isFalse();
         assertThat(runner.snapshot()).isNull();
@@ -81,7 +84,7 @@ class TestRunnerThreadTest {
     @Timeout(15)
     void aStartWaitsOutABootDeEnergizeThatFinishesWithinTheBound() throws Exception {
         wireRunScope();
-        CountDownLatch token = BootDeEnergizeGate.begin();
+        CountDownLatch token = BootDeEnergizeGate.begin(BootDeEnergizer.PURPOSE);
         Thread.ofPlatform().start(() -> {
             try {
                 Thread.sleep(100);
@@ -183,6 +186,35 @@ class TestRunnerThreadTest {
         // STARTING -> STOPPING is illegal; before the fix the Stop was dropped and setup() energized.
         assertThat(runner.snapshot().state()).isEqualTo(TestState.ABORTED);
         verify(motorSafetyController).latchStop(anyString());
+        awaitRunEnd();
+        // The run's last stop is not provisional, so the Stop runs none of its own.
+        verify(motorSafetyController, never()).safeStop(anyString());
+    }
+
+    /**
+     * BL-228: the Stop's interrupt cut the runner's own stop short (its tier-2 verify), so the run's
+     * last stop is provisional and nothing else of the run stops again. The Stop re-runs it from its
+     * own thread, once the runner has ended.
+     */
+    @Test
+    @Timeout(15)
+    void anOperatorStopWhoseInterruptCutTheRunnersStopShortReRunsItFromTheStopThread() throws Exception {
+        wireRunScope();
+        CountDownLatch inStartup = blockRunnerInStartup();
+        when(motorSafetyController.isLastStopRetryable()).thenReturn(true);
+        AtomicBoolean runnerAliveAtRetry = new AtomicBoolean(true);
+        when(motorSafetyController.safeStop(contains("cut short"))).thenAnswer(invocation -> {
+            runnerAliveAtRetry.set(((Thread) getField("thread")).isAlive());
+            return new SafeStopResult(SafeStopResult.Tier.FRESH_HANDLE, true, true, true, 0, "standstill");
+        });
+
+        runner.startThread(runnableDestructive());
+        assertThat(inStartup.await(5, TimeUnit.SECONDS)).isTrue();
+        runner.stopThread();
+
+        verify(motorSafetyController, times(1)).safeStop(anyString());
+        verify(motorSafetyController).safeStop(contains("cut short"));
+        assertThat(runnerAliveAtRetry).as("re-run only after the runner ended").isFalse();
         awaitRunEnd();
     }
 
@@ -290,7 +322,7 @@ class TestRunnerThreadTest {
         when(testRunnerFactory.createGapRecorder(anyLong(), any(), any())).thenReturn(mock(GapRecorder.class));
         when(testRunnerFactory.createStateBroadcaster(anyLong(), any()))
                 .thenReturn(mock(TestStateBroadcaster.class));
-        when(testRunnerFactory.createStatusPersister(anyLong(), any(), any(), any(), any()))
+        when(testRunnerFactory.createStatusPersister(anyLong(), any(), any(), any()))
                 .thenReturn(mock(TestResultStatusPersister.class));
     }
 
@@ -315,6 +347,12 @@ class TestRunnerThreadTest {
             Thread.sleep(10);
         }
         assertThat(condition.getAsBoolean()).isTrue();
+    }
+
+    private Object getField(String name) throws Exception {
+        Field field = TestRunnerThread.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(runner);
     }
 
     /** Run-scoped state the runner only ever assigns itself; reflection is how a test can stage it. */

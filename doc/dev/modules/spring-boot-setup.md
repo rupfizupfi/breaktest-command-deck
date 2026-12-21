@@ -113,12 +113,13 @@ There is no fallback in either direction. Rationale: [`dev/backend/device-api.md
 2. Spring loads `application.properties`, then `application-dev.properties` (or `-docker`), populating `Environment`.
    In `:command-deck`, `HardwareModeCheck` runs here — before any bean is created — and aborts the boot if the selected `deck.hardware.mode` cannot be served.
 3. Flyway migrates the schema (baselining a pre-Flyway one), then Hibernate boots and validates the entities against it.
+   In `:command-deck` every `DataSource` depends on `BootDeEnergizer` (`BootDeEnergizer.DataSourceWaitsForIt`), so the real-mode boot de-energize has started before the first connection, and a database that is down or hung can neither delay it nor, by failing the boot here, prevent it ([`safety-and-recovery.md`](../backend/safety-and-recovery.md#state-machine-and-persistence)).
 4. Vaadin scans `vaadin.allowed-packages` for `@Route`, `@BrowserCallable`, `AppShellConfigurator`, etc., and exposes the React bundle at the servlet root.
 5. `WebSocketConfig` registers the `/status` STOMP endpoint and guards the client inbound channel.
 6. `SecurityConfiguration`'s `SecurityFilterChain` bean registers the HTTP filters, with defaults from `VaadinSecurityConfigurer`. Only `/api/ControllerEndpoint/**` is `permitAll()`; the file and download controllers need a session — see [`dev/backend/security-and-tenancy.md`](../backend/security-and-tenancy.md).
 7. Application is ready to serve; the `ApplicationRunner`s (`DevUserSeeder`, `InitialAdminBootstrap`) seed accounts.
 
-In `:command-deck`, `DeviceService` builds the load cell and frequency inverter from their injected providers ([`hardware-integration.md`](../backend/hardware-integration.md)).
+In `:command-deck`, `DeviceService` builds the load cell from its injected provider and takes the `FrequencyInverterDevice` bean, which is built ahead of the database for the boot de-energize ([`hardware-integration.md`](../backend/hardware-integration.md)).
 
 ### Docker startup
 Both images share one entrypoint that unwraps the DB-password secret and

@@ -36,7 +36,7 @@ import static org.junit.jupiter.api.Assumptions.abort;
  * <p>Windows only: both drivers refuse to register elsewhere (doc/dev/backend/driver-jars.md).
  *
  * <p>Touches no hardware. Nothing calls a provider's {@code open()}: the only startup path that
- * reaches the drive, {@code StartupRecoveryRunner}'s boot de-energize, runs on every real-mode boot
+ * reaches the drive, {@code BootDeEnergizer}'s boot de-energize, runs on every real-mode boot
  * and is switched off here by {@code deck.startup.de-energize=false} - that property is the safety
  * interlock, do not drop it. On context close {@code ShutdownSafeStop} finds no open drive handle and
  * only latches. The fresh in-memory database holds only the migrations' reference data, and

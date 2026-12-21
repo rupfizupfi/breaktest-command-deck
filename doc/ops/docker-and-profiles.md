@@ -47,7 +47,8 @@ e.g. a shared test database).
 
 > **OQ-61 belongs to the bench.** It is the deployment that must reach the cloud
 > Postgres, and it takes its URL from `script/run-bench.ps1` (`DB_URL`, no local
-> fallback). The cloud host is owner-owed.
+> fallback). The host lives only in the bench's environment, never in code or
+> docs. A link that drops mid-run does not stop the run — see Known limits.
 
 ## Diagram — deployment topology
 
@@ -82,7 +83,7 @@ flowchart TB
         ENV["docker/.env (per host,<br/>from .env.example)<br/>KEY_STORE_PASSWORD<br/>COMPOSE_PROFILES"]
     end
 
-    RB -- "JDBC :5432 — the cloud database,<br/>URL owner-owed (OQ-61)" --> DB
+    RB -- "JDBC :5432 — the cloud database,<br/>URL from the bench env (OQ-61)" --> DB
 
     BT --> SD
     BT --> SC
@@ -229,9 +230,21 @@ are skipped.
 
 ## Known limits
 
-- The *bench* does not use the cloud Postgres yet. The URL is externalised (`${DB_URL:...}`) and
-  `script/run-bench.ps1` refuses to start without it; the cloud host and what happens to a running
-  test when the link drops are owner-owed. Simulated container runs stay on the local db (OQ-61).
+- The bench reaches the cloud Postgres through `DB_URL` alone (`script/run-bench.ps1` refuses to
+  start without it); the host is environment-only. Starting a run needs the database; a link that
+  drops **mid-run** never touches the run: `TestResultStatusPersister` keeps the newest status and
+  retries it (1, 2, 5, 15 s, then every 60 s) on one application-wide writer thread
+  (`StatusPersistScheduler`) until the link is back. A re-run of the same result supersedes the
+  older run's write. Simulated container runs stay on the local db (OQ-61).
+- **Restart with a write pending.** A graceful stop gives each write still in backoff one immediate
+  attempt, 2 s in all; what has not landed then is lost. If an earlier status of that run had
+  landed, the next boot's orphan sweep marks the `IN_PROGRESS`/`INTERRUPTED` row `ABORTED`
+  (`orphan-abort`); if none had, the row keeps its status from before the run. The run log on the
+  bench keeps the real outcome either way.
+- **A hung write blocks every later one.** All status writes share one thread and pgjdbc has no
+  socket timeout by default, so a save whose reply is lost on a dead link waits forever and no
+  later status of any run lands until restart. Bound it with `socketTimeout` and `tcpKeepAlive` on
+  `DB_URL` ([`bench-deployment.md`](bench-deployment.md#environment)).
 - The `rclone` service is not defined in the compose file, so `.env.example` does not activate
   it. Its intended purpose is off-tester backup of result files; target, credentials and schedule
   are unrecorded (OQ-56).

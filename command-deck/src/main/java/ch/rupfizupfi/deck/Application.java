@@ -1,5 +1,6 @@
 package ch.rupfizupfi.deck;
 
+import ch.rupfizupfi.deck.testrunner.BootDeEnergizer;
 import com.vaadin.flow.component.dependency.StyleSheet;
 import com.vaadin.flow.component.page.AppShellConfigurator;
 import com.vaadin.flow.component.page.ColorScheme;
@@ -16,6 +17,13 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 public class Application implements AppShellConfigurator {
 
     public static void main(String[] args) {
-        SpringApplication.run(Application.class, args);
+        application().run(args);
+    }
+
+    /** The deck as {@link #main} runs it, for a test of its wiring. */
+    static SpringApplication application() {
+        SpringApplication application = new SpringApplication(Application.class);
+        application.addListeners(new BootDeEnergizer.FailedBootHold());
+        return application;
     }
 }

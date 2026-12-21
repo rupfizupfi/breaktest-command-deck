@@ -27,7 +27,6 @@ import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.Optional;
-import java.util.concurrent.Executor;
 import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -117,12 +116,13 @@ public class TestRunnerFactory {
                 testResultId, snapshotSupplier);
     }
 
-    public TestResultStatusPersister createStatusPersister(long testResultId, Executor persistExecutor,
-                                                           RecoveryGates gates, IntSupplier gapCount,
+    public TestResultStatusPersister createStatusPersister(long testResultId, RecoveryGates gates,
+                                                           IntSupplier gapCount,
                                                            LongSupplier droppedSampleCount) {
         return new TestResultStatusPersister(testResultId,
                 applicationContext.getBean(TestResultRepository.class),
-                applicationContext.getBean(ObjectMapper.class), persistExecutor, gates, gapCount,
+                applicationContext.getBean(ObjectMapper.class),
+                applicationContext.getBean(StatusPersistScheduler.class), gates, gapCount,
                 droppedSampleCount);
     }
 

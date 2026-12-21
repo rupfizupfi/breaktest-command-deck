@@ -18,6 +18,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -242,6 +243,148 @@ class TransactionSchedulerTest {
         assertThat(scheduler.call(DriveLane.CONTROL, "start", tx("start", 1))).isEqualTo("start");
     }
 
+    /**
+     * The request is stamped with the epoch the stop just bumped, so the epoch cannot keep it behind
+     * the stop: only the bump and the enqueue being one step can. The hook returns once the other
+     * submitter is held up by that step, or once the idle I/O thread has sent the request ahead.
+     */
+    @Test
+    void aControlRequestSubmittedBetweenAStopsEpochBumpAndItsEnqueueGoesOutAfterTheStop() {
+        var scheduler = scheduler(GENEROUS);
+        var start = new AtomicReference<CompletableFuture<String>>();
+        var submitter = new AtomicReference<Thread>();
+        scheduler.afterStopEpochBump(() -> {
+            submitter.set(Thread.ofPlatform().start(
+                    () -> start.set(scheduler.submit(DriveLane.CONTROL, "start", tx("start", 1)))));
+            awaitBlockedOrSent(submitter.get(), "start");
+        });
+
+        assertThat(scheduler.call(DriveLane.STOP, "stop", tx("stop", 1))).isEqualTo("stop");
+        join(submitter.get());
+
+        try {
+            assertThat(start.get().join()).isEqualTo("start");
+            assertThat(sent).containsExactly("stop", "start");
+        } catch (CompletionException e) {
+            assertThat(e).hasCauseInstanceOf(StaleStopEpochException.class);
+            assertThat(sent).containsExactly("stop");
+        }
+        assertThat(scheduler.stopEpoch()).isEqualTo(1);
+    }
+
+    /**
+     * The loop side of the same step: a stop and a request stamped with its epoch are submitted while
+     * the I/O thread, having found no stop queued, is about to pick lane work. Taking the stop and
+     * picking the lanes in one locked step holds the submitter until the pick is done, so the stop
+     * is seen first on the next step; with two steps the request would be picked ahead of the stop
+     * (BL-234). The hook returns once the submitter is held up, or once it has queued both. It is
+     * armed only after this thread's last submission, so nothing but the lock can hold the submitter.
+     */
+    @Test
+    void aStopSubmittedWhileTheIoThreadChoosesItsNextTransactionGoesOutBeforeWorkStampedWithItsEpoch() {
+        var scheduler = scheduler(GENEROUS);
+        var armed = new AtomicBoolean();
+        var submitted = new AtomicBoolean();
+        var stop = new AtomicReference<CompletableFuture<String>>();
+        var start = new AtomicReference<CompletableFuture<String>>();
+        var submitter = new AtomicReference<Thread>();
+        scheduler.afterStopPollLocked(() -> {
+            if (!armed.getAndSet(false)) {
+                return;
+            }
+            submitter.set(Thread.ofPlatform().start(() -> {
+                stop.set(scheduler.submit(DriveLane.STOP, "stop", tx("stop", 1)));
+                start.set(scheduler.submit(DriveLane.CONTROL, "start", tx("start", 1)));
+                submitted.set(true);
+            }));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (submitter.get().getState() != Thread.State.BLOCKED && !submitted.get()
+                    && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+        });
+
+        var wake = scheduler.submit(DriveLane.STATUS, "wake", tx("wake", 20));
+        armed.set(true);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (submitter.get() == null && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        join(submitter.get());
+
+        assertThat(wake.join()).isEqualTo("wake");
+        assertThat(stop.get().join()).isEqualTo("stop");
+        try {
+            assertThat(start.get().join()).isEqualTo("start");
+            assertThat(sent).containsSubsequence("stop", "start");
+        } catch (CompletionException e) {
+            assertThat(e).hasCauseInstanceOf(StaleStopEpochException.class);
+            assertThat(sent).doesNotContain("start");
+        }
+        assertThat(scheduler.stopEpoch()).isEqualTo(1);
+    }
+
+    /**
+     * A stop's deadline starts once it is queued: a submitter held up before that is never told
+     * "not sent yet" for a stop the idle I/O thread then sends at once.
+     */
+    @Test
+    void aStopsDeadlineStartsWhenItIsQueued() {
+        var scheduler = scheduler(new LaneDeadlines(Duration.ofMillis(SLOW), Duration.ofSeconds(2),
+                Duration.ofSeconds(2), Duration.ofSeconds(2), Duration.ofSeconds(2)));
+        scheduler.afterStopEpochBump(() -> sleep(2 * SLOW));
+
+        var stop = scheduler.submit(DriveLane.STOP, "stop", tx("stop", 1));
+
+        assertThat(stop.join()).isEqualTo("stop");
+        assertThat(sent).containsExactly("stop");
+    }
+
+    @Test
+    void aStopRefusedByCloseLeavesTheEpochUnmoved() {
+        var scheduler = scheduler(GENEROUS);
+        scheduler.call(DriveLane.STOP, "stop", tx("stop", 1));
+        scheduler.close();
+
+        assertThatThrownBy(() -> scheduler.submit(DriveLane.STOP, "late", tx("late", 1)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("is closed");
+        assertThatThrownBy(() -> scheduler.call(DriveLane.STOP, "lateSync", tx("lateSync", 1)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("is closed");
+        assertThat(scheduler.stopEpoch()).as("one per stop that was queued").isEqualTo(1);
+        assertThat(sent).containsExactly("stop");
+    }
+
+    /**
+     * close() arrives while a stop is between its epoch bump and its enqueue: it waits for that
+     * step, so the stop is queued before the handle closes and goes out before the port closes.
+     */
+    @Test
+    void aCloseThatRacesAStopSubmissionQueuesTheStopFirstAndSendsIt() {
+        var lastActAfter = new CopyOnWriteArrayList<List<String>>();
+        var scheduler = scheduler(GENEROUS, () -> lastActAfter.add(List.copyOf(sent)));
+        var closer = new AtomicReference<Thread>();
+        var closeFailure = new AtomicReference<Throwable>();
+        scheduler.afterStopEpochBump(() -> {
+            closer.set(Thread.ofPlatform().start(() -> {
+                try {
+                    scheduler.close();
+                } catch (Throwable t) {
+                    closeFailure.set(t);
+                }
+            }));
+            awaitBlocked(closer.get());
+        });
+
+        var stop = scheduler.submit(DriveLane.STOP, "stop", tx("stop", 1));
+
+        assertThat(stop.join()).isEqualTo("stop");
+        join(closer.get());
+        assertThat(closeFailure.get()).as("close() returned normally").isNull();
+        assertThat(sent).containsExactly("stop");
+        assertThat(lastActAfter).as("the port closed after the stop went out").containsExactly(List.of("stop"));
+        assertThat(scheduler.stopEpoch()).isEqualTo(1);
+    }
+
     // ---- linked groups ----------------------------------------------------------------------
 
     @Test
@@ -276,6 +419,29 @@ class TransactionSchedulerTest {
         assertThat(admitted.get()).isInstanceOf(StaleStopEpochException.class);
     }
 
+    /**
+     * The window between the I/O thread's epoch check of an admission, outside the lock, and the
+     * admission itself: a stop queued there must refuse the group, never hand the opener a group
+     * that is stale before it runs (BL-236).
+     */
+    @Test
+    void aStopQueuedBetweenTheStalenessCheckAndAdmissionRejectsTheGroup() {
+        var scheduler = scheduler(GENEROUS);
+        var stop = new AtomicReference<CompletableFuture<String>>();
+        scheduler.beforeAdmit(() -> join(Thread.ofPlatform().start(
+                () -> stop.set(scheduler.submit(DriveLane.STOP, "stop", tx("stop", 1))))));
+        long epoch = scheduler.stopEpoch();
+
+        assertThatThrownBy(() -> scheduler.openGroup(epoch)).isInstanceOf(StaleStopEpochException.class)
+                .hasMessageContaining("a stop intervened");
+
+        assertThat(stop.get().join()).isEqualTo("stop");
+        assertThat(sent).containsExactly("stop");
+        assertThat(scheduler.stopEpoch()).isEqualTo(1);
+        assertThat(scheduler.call(DriveLane.CONTROL, "start", tx("start", 1))).isEqualTo("start");
+        assertThat(scheduler.isInsideOwnGroup()).isFalse();
+    }
+
     @Test
     void nothingButAStopRunsBetweenAGroupsCalls() {
         var scheduler = scheduler(GENEROUS);
@@ -305,40 +471,39 @@ class TransactionSchedulerTest {
 
             assertThatThrownBy(() -> scheduler.callLinked(group, DriveLane.CONTROL, "g2", tx("g2", 1)))
                     .isInstanceOf(StaleStopEpochException.class);
+            // The cut freed the lanes: the read goes out while the body still holds the group open.
+            assertThat(outside).succeedsWithin(Duration.ofMillis(SLOW + SLACK)).isEqualTo("outside");
         }
-        outside.join();
 
         assertThat(sent).containsExactly("g1", "stop", "outside");
     }
 
     /**
-     * The group's epoch is read after a stop bumped it but before the stop reached the queue, so the
-     * group is admitted and runs; the stop going out must still cut it, or its later calls would
-     * follow a stop that already returned.
+     * A group that reads the epoch a stop just bumped, before that stop is queued, is fenced on the
+     * new epoch, so it must run after the stop, not ahead of it.
      */
     @Test
-    void aStopDispatchedDuringAGroupCutsItWhateverEpochTheGroupRead() {
+    void aGroupThatReadsTheEpochOfAStopNotYetQueuedRunsAfterTheStop() {
         var scheduler = scheduler(GENEROUS);
-        var bumped = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
+        var opener = new AtomicReference<Thread>();
+        var g1 = new AtomicReference<Object>();
         scheduler.afterStopEpochBump(() -> {
-            bumped.countDown();
-            await(release);
+            opener.set(Thread.ofPlatform().start(() -> {
+                try (var group = scheduler.openGroup(scheduler.stopEpoch())) {
+                    g1.set(scheduler.callLinked(group, DriveLane.SETPOINT, "g1", tx("g1", 1)));
+                } catch (Throwable t) {
+                    g1.set(t);
+                }
+            }));
+            awaitBlockedOrSent(opener.get(), "g1");
         });
-        Thread stopper = Thread.ofPlatform().start(() -> scheduler.call(DriveLane.STOP, "stop", tx("stop", 1)));
-        assertThat(await(bumped)).as("the stop bumped the epoch").isTrue();
 
-        try (var group = scheduler.openGroup(scheduler.stopEpoch())) {
-            assertThat(group.expectedEpoch()).as("fenced on the post-bump epoch").isEqualTo(1);
-            scheduler.callLinked(group, DriveLane.SETPOINT, "g1", tx("g1", 1));
-            release.countDown();
-            join(stopper);
+        assertThat(scheduler.call(DriveLane.STOP, "stop", tx("stop", 1))).isEqualTo("stop");
+        join(opener.get());
 
-            assertThatThrownBy(() -> scheduler.callLinked(group, DriveLane.CONTROL, "g2", tx("g2", 1)))
-                    .isInstanceOf(StaleStopEpochException.class);
-        }
-
-        assertThat(sent).containsExactly("g1", "stop");
+        assertThat(g1.get()).isEqualTo("g1");
+        assertThat(sent).containsExactly("stop", "g1");
+        assertThat(scheduler.stopEpoch()).isEqualTo(1);
     }
 
     /** A stop dispatches ahead of the group anyway, so refusing one protects nothing. */
@@ -488,6 +653,7 @@ class TransactionSchedulerTest {
         sleep(SLOW / 3);
         assertThatThrownBy(() -> scheduler.call(DriveLane.STOP, "stop", tx("stop", 1)))
                 .isInstanceOf(DriveDeadlineException.class);
+        assertThat(sent).as("the stop is still queued behind the wedge").containsExactly("wedged");
 
         long started = System.nanoTime();
         assertThatThrownBy(scheduler::close).isInstanceOf(DriveClosePendingException.class)
@@ -552,17 +718,6 @@ class TransactionSchedulerTest {
     }
 
     @Test
-    void aStopThatLosesTheRaceWithCloseFailsInsteadOfHanging() {
-        var scheduler = scheduler(GENEROUS);
-        scheduler.afterStopEpochBump(() -> join(Thread.ofPlatform().start(scheduler::close)));
-
-        var stop = scheduler.submit(DriveLane.STOP, "stop", tx("stop", 1));
-
-        assertThatThrownBy(stop::join).hasCauseInstanceOf(IllegalStateException.class);
-        assertThat(sent).isEmpty();
-    }
-
-    @Test
     void closeOnTheIoThreadIsRefused() {
         var scheduler = scheduler(GENEROUS);
 
@@ -585,7 +740,101 @@ class TransactionSchedulerTest {
         assertThat(scheduler.call(DriveLane.STATUS, "next", tx("next", 1))).isEqualTo("next");
     }
 
+    @Test
+    void anErrorInOneTransactionDoesNotStopAQueuedStop() {
+        var scheduler = scheduler(GENEROUS);
+        var broken = scheduler.submit(DriveLane.STATUS, "broken", () -> {
+            sent.add("broken");
+            Thread.sleep(SLOW);
+            throw new AssertionError("native fault");
+        });
+        sleep(SLOW / 3);
+
+        assertThat(scheduler.call(DriveLane.STOP, "stop", tx("stop", 1))).isEqualTo("stop");
+        assertThatThrownBy(broken::join).hasCauseInstanceOf(AssertionError.class);
+        assertThat(sent).containsExactly("broken", "stop");
+    }
+
+    /**
+     * An Error raised on the I/O thread outside a transaction's own failure handling ends it. The
+     * stop it had in hand, the one still queued and the queued read cannot go out any more; their
+     * callers are told so - not that the handle was closed or a deadline passed - and the port
+     * still closes. A stop submitted afterwards is refused and moves no epoch.
+     */
+    @Test
+    void anErrorEscapingDispatchFailsTheStopsAsStoppedDispatchingAndStillRunsTheLastAct() {
+        var lastActThreads = new CopyOnWriteArrayList<String>();
+        var scheduler = scheduler(GENEROUS, () -> lastActThreads.add(Thread.currentThread().getName()));
+        var armed = new AtomicBoolean();
+        var escaped = new AssertionError("escaped the transaction");
+        scheduler.beforeDispatch(() -> {
+            if (armed.getAndSet(false)) {
+                throw escaped;
+            }
+        });
+        scheduler.submit(DriveLane.STATUS, "wedge", tx("wedge", SLOW));
+        sleep(SLOW / 3);
+        armed.set(true);
+        var read = scheduler.submit(DriveLane.STATUS, "read", tx("read", 1));
+        var inHand = scheduler.submit(DriveLane.STOP, "inHand", tx("inHand", 1));
+        var queued = scheduler.submit(DriveLane.STOP, "queued", tx("queued", 1));
+
+        for (var future : List.of(inHand, queued, read)) {
+            assertThatThrownBy(future::join).hasCauseInstanceOf(IllegalStateException.class)
+                    .cause().hasMessageContaining("stopped dispatching")
+                    .hasMessageNotContaining("was closed").hasMessageNotContaining("deadline")
+                    .cause().as("the Error rides on the failure it caused").isSameAs(escaped);
+        }
+        awaitTerminated(scheduler);
+        assertThat(sent).containsExactly("wedge");
+        assertThat(lastActThreads).as("the port closed on the I/O thread").containsExactly("test-io");
+        assertThatThrownBy(() -> scheduler.submit(DriveLane.STOP, "late", tx("late", 1)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(scheduler.stopEpoch()).isEqualTo(2);
+        assertThatCode(scheduler::close).doesNotThrowAnyException();
+    }
+
+    /**
+     * close() reports only the last act's failure: an Error that ended the I/O thread is not a close
+     * failure - the port closed - so close() returns normally and tier 2 may open the next session.
+     * The Error went to the thread's uncaught handler and rode on the failures it caused (BL-235).
+     */
+    @Test
+    void anErrorThatEndedTheIoThreadNeverReachesClose() {
+        var lastActRuns = new CopyOnWriteArrayList<String>();
+        var scheduler = scheduler(GENEROUS, () -> lastActRuns.add("port closed"));
+        scheduler.beforeDispatch(() -> {
+            throw new AssertionError("escaped the transaction");
+        });
+        var read = scheduler.submit(DriveLane.STATUS, "read", tx("read", 1));
+        assertThatThrownBy(read::join).hasCauseInstanceOf(IllegalStateException.class)
+                .cause().hasCauseInstanceOf(AssertionError.class);
+        awaitTerminated(scheduler);
+
+        assertThatCode(scheduler::close).doesNotThrowAnyException();
+        assertThat(lastActRuns).containsExactly("port closed");
+        assertThat(sent).isEmpty();
+    }
+
     // ---- helpers ----------------------------------------------------------------------------
+
+    /** Returns once {@code thread} waits for a monitor - here the scheduler's lock, held by the caller. */
+    private static void awaitBlocked(Thread thread) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        assertThat(thread.getState()).as(thread.getName() + " blocked on the lock").isEqualTo(Thread.State.BLOCKED);
+    }
+
+    /** {@link #awaitBlocked}, or until the transaction {@code name} went out instead. */
+    private void awaitBlockedOrSent(Thread thread, String name) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.getState() != Thread.State.BLOCKED && !sent.contains(name)
+                && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+    }
 
     private static void assertStale(CompletableFuture<?> future) {
         assertThatThrownBy(future::join).isInstanceOf(CompletionException.class)

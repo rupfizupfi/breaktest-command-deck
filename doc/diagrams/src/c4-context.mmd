@@ -6,7 +6,7 @@ flowchart TB
     AD["Lab Admin<br/>(USER+ADMIN role)"]:::actor
 
     subgraph SUT["Breaktest Command Deck (system)"]
-        SYS["Two Spring Boot deployments, two hosts<br/>cms in the cloud · deck on the tester<br/>one shared schema, one shared DB intended (OQ-61)"]
+        SYS["Two Spring Boot deployments, two hosts<br/>cms in the cloud · deck on the tester<br/>one shared schema, one shared cloud DB (OQ-61)"]
     end
 
     HW["Test bench<br/>(electric motor + load cell<br/>+ frequency inverter + relays)"]:::external

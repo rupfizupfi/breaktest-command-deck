@@ -12,6 +12,7 @@ import ch.rupfizupfi.deck.device.api.DriveLinkSubscription;
 import ch.rupfizupfi.deck.device.api.DriveProvider;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -52,6 +53,7 @@ import java.util.function.Function;
  * stop on the UP after it. A lost USB link is a safety event, not a comms hiccup: the drive does
  * not stop by itself when its USB link is lost (OQ-85, bench 2026-10-19).
  */
+@Component
 public class FrequencyInverterDevice extends Device {
     private static final Logger logger = LoggerFactory.getLogger(FrequencyInverterDevice.class);
 

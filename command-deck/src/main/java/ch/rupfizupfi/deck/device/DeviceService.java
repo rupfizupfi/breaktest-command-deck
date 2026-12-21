@@ -1,7 +1,6 @@
 package ch.rupfizupfi.deck.device;
 
 import ch.rupfizupfi.deck.data.SettingRepository;
-import ch.rupfizupfi.deck.device.api.DriveProvider;
 import ch.rupfizupfi.deck.device.api.LoadCellStreamProvider;
 import ch.rupfizupfi.deck.device.frequencyinverter.DeviceInfoBroadcaster;
 import ch.rupfizupfi.deck.device.frequencyinverter.DriveLinkBroadcaster;
@@ -27,12 +26,15 @@ public class DeviceService {
     /**
      * @param sessionAware the same bean as {@code loadCellStreamProvider} when that bean also tells a
      *                     reconnect from a first open (the simulator); absent for a driver
+     * @param frequencyInverter a bean of its own, not built here, so the boot de-energize, which every
+     *                          DataSource depends on, reaches it without pulling in this service's
+     *                          messaging and broker graph
      */
     public DeviceService(SimpMessagingTemplate template, SettingRepository settingRepository,
-                         DriveProvider driveProvider, LoadCellStreamProvider loadCellStreamProvider,
+                         FrequencyInverterDevice frequencyInverter, LoadCellStreamProvider loadCellStreamProvider,
                          ObjectProvider<SessionAwareStreamProvider> sessionAware) {
         this.settingRepository = settingRepository;
-        frequencyInverter = new FrequencyInverterDevice(driveProvider);
+        this.frequencyInverter = frequencyInverter;
         loadCell = new LoadCellDevice(sessionAwareView(loadCellStreamProvider, sessionAware.getIfAvailable()));
         loadCell.registerObserver(new ForceBroadcaster(template));
         deviceInfoBroadcaster = new DeviceInfoBroadcaster(template);

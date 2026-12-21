@@ -93,7 +93,7 @@ class DriveLinkBroadcasterTest {
         var provider = new SimulatedDriveProvider(new SimulatedBench(new SimulatedBenchProperties(), faults), faults);
         @SuppressWarnings("unchecked")
         ObjectProvider<SessionAwareStreamProvider> noSessionAware = mock(ObjectProvider.class);
-        var service = new DeviceService(template, mock(SettingRepository.class), provider,
+        var service = new DeviceService(template, mock(SettingRepository.class), new FrequencyInverterDevice(provider),
                 () -> mock(LoadCellStream.class), noSessionAware);
         assertThat(service.driveLinkStatus()).isEqualTo(DriveLinkStatus.UNKNOWN);
 

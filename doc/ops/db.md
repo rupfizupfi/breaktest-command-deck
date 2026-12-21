@@ -92,9 +92,11 @@ of both modules — and a mismatch fails startup. Entity catalogue:
 `cms` runs in the cloud and `deck` runs on the tester, but they are meant
 to share **one** Postgres in the cloud — the tester writes results
 straight into the authoritative dataset. `application-docker.properties`
-reads `${DB_URL:...}`, defaulting to the Compose-local `db` service; pointing
-the deck at the cloud host is OQ-61. See
-[`docker-and-profiles.md`](docker-and-profiles.md) for the topology.
+reads `${DB_URL:...}`, defaulting to the Compose-local `db` service; the
+bench sets `DB_URL` to the cloud host from its environment only (OQ-61). A
+link that drops mid-run lets the run finish and writes its status once the
+link is back. See [`docker-and-profiles.md`](docker-and-profiles.md) for the
+topology and the restart limit.
 
 ### Dev — H2 file
 
@@ -225,4 +227,5 @@ Flyway rebuilds the schema and reference data; `DevUserSeeder` the accounts.
 ## Known limits
 
 - Databases that `ddl-auto` built still carry `application_user.profile_picture`, which nothing reads; removing it is a migration (OQ-34).
-- The `deck` service uses the Compose-local `db`, not the cloud Postgres (OQ-61).
+- The `deck` service uses the Compose-local `db`, not the cloud Postgres; the bench is what reaches the cloud (OQ-61).
+- A run status still waiting for a dropped link when the deck exits is lost. The next boot marks the row `ABORTED` (`orphan-abort`) only if an earlier status of that run had landed; otherwise the row keeps its status from before the run. The run log keeps the outcome. See [`docker-and-profiles.md`](docker-and-profiles.md#known-limits), which also covers a write hung on a dead socket.

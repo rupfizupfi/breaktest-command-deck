@@ -77,9 +77,6 @@ public class TestRunnerThread {
      */
     private volatile ExecutorService stopFallback;
 
-    /** Its own thread, so database latency never delays the run loop. */
-    private volatile ExecutorService persistExecutor;
-
     private volatile TestStateBroadcaster broadcaster;
     private volatile GapRecorder gapRecorder;
     private volatile CSVStoreService.TestRunFiles runFiles;
@@ -200,8 +197,6 @@ public class TestRunnerThread {
             this.runFiles = testRunnerFactory.createRunFiles(testResultId);
             this.gapRecorder = testRunnerFactory.createGapRecorder(testResultId, runFiles, gates);
             this.stopFallback = Executors.newSingleThreadExecutor(r -> new Thread(r, "stop-fallback"));
-            this.persistExecutor = Executors.newSingleThreadExecutor(
-                    r -> new Thread(r, "test-status-persist"));
 
             TestStateMachine machine = new TestStateMachine();
             TestLogger log = this.testLogger;
@@ -215,7 +210,7 @@ public class TestRunnerThread {
             machine.addListener(this::onTransition);
             machine.addListener(broadcaster);
             machine.addListener(testRunnerFactory.createStatusPersister(
-                    testResultId, persistExecutor, gates, this::gapCount, this::droppedSampleCount));
+                    testResultId, gates, this::gapCount, this::droppedSampleCount));
             machine.transition(TestState.STARTING, "run requested");
 
             this.thread = newRunnerThread(this::run);
@@ -241,9 +236,9 @@ public class TestRunnerThread {
     }
 
     /**
-     * Refuses the Start while the boot de-energize is still pending: it would de-energize this run
-     * mid-setup, leaving it waiting at zero force (H-13). Bounded, since this holds the start lock
-     * on a request thread.
+     * Refuses the Start while a boot task is still pending: the boot de-energize would de-energize
+     * this run mid-setup, leaving it waiting at zero force (H-13), and the orphan sweep would mark
+     * its row ABORTED. Bounded, since this holds the start lock on a request thread.
      */
     private void awaitBootDeEnergize() {
         boolean ready;
@@ -254,9 +249,9 @@ public class TestRunnerThread {
             throw new IllegalStateException("the bench is still initialising, the start was interrupted", e);
         }
         if (!ready) {
-            throw new IllegalStateException("the bench is still initialising: the boot de-energize of the"
-                    + " drive has not finished after " + bootDeEnergizeWaitMs + " ms. Try again shortly;"
-                    + " if this persists the drive open is wedged and the deck needs a restart.");
+            throw new IllegalStateException("the bench is still initialising, still pending after "
+                    + bootDeEnergizeWaitMs + " ms: " + BootDeEnergizeGate.pendingPurposes()
+                    + ". Try again shortly.");
         }
     }
 
@@ -310,6 +305,8 @@ public class TestRunnerThread {
                     logger.warn("Test runner did not stop within {} ms, stopping the motor directly",
                             GRACEFUL_STOP_TIMEOUT_MS + INTERRUPTED_STOP_TIMEOUT_MS);
                     reportStop(motorSafetyController.safeStop("runner did not stop on request"));
+                } else {
+                    reRunAProvisionalStop(currentThread);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -345,6 +342,22 @@ public class TestRunnerThread {
         } else {
             machine.transition(TestState.STOPPING, "stopped by the operator");
         }
+    }
+
+    /**
+     * The ended runner's last stop may be provisional: typically its tier-2 verify, cut short by the
+     * interrupt above (I2). Nothing else of this run stops again, so it is re-run from here, where no
+     * interrupt is pending and the runner's teardown no longer holds the device. Under the start
+     * lock, so a Start cannot clear the latch between the check and the stop and have its own run
+     * stopped instead.
+     */
+    private synchronized void reRunAProvisionalStop(Thread endedRunner) {
+        if (this.thread != endedRunner || !motorSafetyController.isLastStopRetryable()) {
+            return;
+        }
+        logger.warn("the run's last motor stop was cut short or could not run, re-running it");
+        reportStop(motorSafetyController.safeStop("operator stop: re-running a stop that was cut short"
+                + " or could not run"));
     }
 
     private void reportStop(SafeStopResult result) {
@@ -627,14 +640,7 @@ public class TestRunnerThread {
             fallback.shutdown();
         }
 
-        // shutdown(), not shutdownNow(): the queued terminal save takes the run out of IN_PROGRESS.
-        ExecutorService persist = this.persistExecutor;
-        if (persist != null) {
-            persist.shutdown();
-        }
-
         this.stopFallback = null;
-        this.persistExecutor = null;
         this.broadcaster = null;
 
         // end() is idempotent, so stopThread() may close the same logger from the operator's thread.

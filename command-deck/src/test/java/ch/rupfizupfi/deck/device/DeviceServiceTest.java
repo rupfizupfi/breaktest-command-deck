@@ -5,6 +5,7 @@ import ch.rupfizupfi.deck.device.api.Drive;
 import ch.rupfizupfi.deck.device.api.DriveProvider;
 import ch.rupfizupfi.deck.device.api.LoadCellStream;
 import ch.rupfizupfi.deck.device.api.LoadCellStreamProvider;
+import ch.rupfizupfi.deck.device.frequencyinverter.FrequencyInverterDevice;
 import ch.rupfizupfi.deck.device.loadcell.SessionAwareStreamProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -37,7 +38,7 @@ class DeviceServiceTest {
         @SuppressWarnings("unchecked")
         ObjectProvider<SessionAwareStreamProvider> noSessionAware = mock(ObjectProvider.class);
         var service = new DeviceService(mock(SimpMessagingTemplate.class), mock(SettingRepository.class),
-                drives, () -> mock(LoadCellStream.class), noSessionAware);
+                new FrequencyInverterDevice(drives), () -> mock(LoadCellStream.class), noSessionAware);
         var inverter = service.getFrequencyInverter();
 
         service.enableInfoBroadcasting();
@@ -66,9 +67,9 @@ class DeviceServiceTest {
         @SuppressWarnings("unchecked")
         ObjectProvider<SessionAwareStreamProvider> noSessionAware = mock(ObjectProvider.class);
         var service = new DeviceService(mock(SimpMessagingTemplate.class), mock(SettingRepository.class),
-                () -> {
+                new FrequencyInverterDevice(() -> {
                     throw new IllegalStateException("no drive on the bus");
-                }, () -> mock(LoadCellStream.class), noSessionAware);
+                }), () -> mock(LoadCellStream.class), noSessionAware);
 
         assertThatThrownBy(service::enableInfoBroadcasting).hasMessageContaining("no drive on the bus");
         assertThat(service.getLoadCell().isConnected()).isFalse();
@@ -82,7 +83,7 @@ class DeviceServiceTest {
         @SuppressWarnings("unchecked")
         ObjectProvider<SessionAwareStreamProvider> noSessionAware = mock(ObjectProvider.class);
         var service = new DeviceService(mock(SimpMessagingTemplate.class), mock(SettingRepository.class),
-                () -> sneakyThrow(new java.io.IOException("USB transfer failed")),
+                new FrequencyInverterDevice(() -> sneakyThrow(new java.io.IOException("USB transfer failed"))),
                 () -> mock(LoadCellStream.class), noSessionAware);
 
         assertThatThrownBy(service::enableInfoBroadcasting)

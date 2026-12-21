@@ -387,7 +387,9 @@ class MotorSafetyControllerTest {
                 .contains("still in flight")
                 .contains("tier 1 failed and tier 2 could not run")
                 .contains("USE THE PHYSICAL E-STOP")
+                .contains("the next safeStop of this run retries")
                 .doesNotContain("re-enumerated");
+        assertThat(controller.isLastStopRetryable()).isTrue();
     }
 
     /** Tier 2's own handle can wedge too: its pending close is parked so the next connect waits for it. */
@@ -453,7 +455,7 @@ class MotorSafetyControllerTest {
         controller.energize(d -> {
         });
         handleOpen = false;
-        // invalidateConnection sits in stopWithFreshHandle's finally, outside the tier's own catch, so
+        // invalidateConnection sits in tier 2's exclusive section's finally, outside the tier's own catch, so
         // this explodes the tier dispatch itself rather than a tier that already catches its failures.
         doThrow(new IllegalStateException("dispatch boom")).when(device).invalidateConnection();
 
@@ -462,6 +464,9 @@ class MotorSafetyControllerTest {
 
         assertThat(result.get().tier()).isEqualTo(SafeStopResult.Tier.NONE);
         assertThat(result.get().detail()).contains("safeStop failed unexpectedly");
+        // A broken dispatch is replayed, not re-run (I2).
+        assertThat(controller.isLastStopRetryable()).isFalse();
+        assertThat(controller.safeStop("repeat")).isSameAs(result.get());
     }
 
     @Test
@@ -476,6 +481,7 @@ class MotorSafetyControllerTest {
         SafeStopResult second = controller.safeStop("repeat from cleanup()");
 
         assertThat(first.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
+        assertThat(first.detail()).doesNotContain("retries");
         assertThat(second).isSameAs(first);
         verifyNoInteractions(device, driveProvider, drive);
     }
@@ -612,6 +618,11 @@ class MotorSafetyControllerTest {
         verify(device, never()).runExclusive(any());
         verify(device, never()).closeDriveHandle();
         verifyNoInteractions(driveProvider);
+        // Replayed: the queued stop leaves when the transaction ends, and no connect() re-opens a
+        // handle that was never invalidated (I2).
+        assertThat(controller.isLastStopRetryable()).isFalse();
+        assertThat(controller.safeStop("cleanup")).isSameAs(result);
+        verify(drive, times(1)).stop();
     }
 
     /**
@@ -829,12 +840,20 @@ class MotorSafetyControllerTest {
         assertThat(result.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
         assertThat(result.needsOperatorAttention()).isTrue();
         assertThat(result.detail()).contains("no drive on USB after 1 open attempt(s)")
-                .contains("USE THE PHYSICAL E-STOP");
+                .contains("USE THE PHYSICAL E-STOP")
+                .doesNotContain("retries");
+        assertThat(quick.isLastStopRetryable()).isFalse();
+        assertThat(quick.safeStop("cleanup")).isSameAs(result);
+        verify(driveProvider, times(1)).open();
     }
 
-    /** An operator Stop's interrupt does not cut the retry short; the flag is restored after it. */
+    /**
+     * An interrupt inside the open retry does not cut it short. The pause runs on tier 2's worker,
+     * so the caller's own interrupt is covered by
+     * {@link #anInterruptWhileTierTwoIsInsideItsOpenIsForwardedOnlyOnceTheOpenReturns}.
+     */
     @Test
-    void anInterruptDuringTheOpenRetryDoesNotCutItShortAndIsRestored() {
+    void anInterruptDuringTheOpenRetryDoesNotCutItShort() {
         var quick = new MotorSafetyController(deviceServiceFor(device), driveProvider, new DriveLinkProperties(), 300,
                 Duration.ofSeconds(60), Duration.ofMillis(500), pause -> {
                     throw new InterruptedException("operator stop");
@@ -845,15 +864,11 @@ class MotorSafetyControllerTest {
         Drive fresh = quietDrive();
         when(driveProvider.open()).thenThrow(new DriveLinkDownException("no drive")).thenReturn(fresh);
 
-        try {
-            quick.safeStop("interrupted retry");
+        quick.safeStop("interrupted retry");
 
-            verify(driveProvider, times(2)).open();
-            verify(fresh).stop();
-            assertThat(Thread.currentThread().isInterrupted()).isTrue();
-        } finally {
-            Thread.interrupted();
-        }
+        verify(driveProvider, times(2)).open();
+        verify(fresh).stop();
+        assertThat(Thread.currentThread().isInterrupted()).as("the caller was never interrupted").isFalse();
     }
 
     /** The device's side of a DOWN, as the real one keeps it: a stop owed until one is delivered. */
@@ -1170,8 +1185,10 @@ class MotorSafetyControllerTest {
                 .contains("tier 2 (FRESH_HANDLE) not attempted")
                 .contains("lifecycle lock")
                 .contains("no fresh handle was opened")
-                .contains("tier 1 failed and tier 2 could not run");
+                .contains("tier 1 failed and tier 2 could not run")
+                .contains("the next safeStop of this run retries");
         assertThat(controller.getLastStopResult()).isSameAs(first);
+        assertThat(controller.isLastStopRetryable()).isTrue();
         verifyNoInteractions(driveProvider);
         verify(device, never()).closeDriveHandle();
         verify(device, never()).invalidateConnection();
@@ -1188,9 +1205,186 @@ class MotorSafetyControllerTest {
         verify(device, times(2)).runExclusive(any());
         verify(fresh).stop();
         verify(device).invalidateConnection();
+        assertThat(controller.isLastStopRetryable()).isFalse();
         // A tier 2 that ran is replayed as before.
         assertThat(controller.safeStop("cleanup")).isSameAs(second);
         verify(device, times(2)).runExclusive(any());
+    }
+
+    /**
+     * BL-228: an operator Stop interrupts the runner inside its tier-2 verify. The stop went out
+     * over the fresh handle, but its standstill was never checked, so the result is provisional: the
+     * next stop of the run re-runs the ladder instead of replaying it, and a tier 2 that ran to its
+     * proof is replayed again from then on.
+     */
+    @Test
+    @Timeout(value = 15, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aTierTwoVerifyCutShortByAnInterruptIsRetriedByTheNextStop() throws Exception {
+        controller.energize(d -> {
+        });
+        handleOpen = false;
+        CountDownLatch firstRead = new CountDownLatch(1);
+        Drive turning = quietDrive();
+        when(turning.getMotorSpeedValueAsRpm()).thenAnswer(invocation -> {
+            firstRead.countDown();
+            return 500;
+        });
+        Drive quiet = quietDrive();
+        when(driveProvider.open()).thenReturn(turning, quiet);
+        AtomicReference<SafeStopResult> cut = new AtomicReference<>();
+        Thread runnerTeardown = new Thread(() -> cut.set(controller.safeStop("test cleanup")));
+        runnerTeardown.start();
+        assertThat(firstRead.await(5, TimeUnit.SECONDS)).isTrue();
+        runnerTeardown.interrupt();
+        runnerTeardown.join(5_000);
+        assertThat(runnerTeardown.isAlive()).isFalse();
+
+        assertThat(cut.get().tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
+        assertThat(cut.get().verified()).isFalse();
+        assertThat(cut.get().detail())
+                .contains("verification aborted by interrupt")
+                .contains("the next safeStop of this run retries");
+        verify(turning).stop();
+        assertThat(controller.getLastStopResult()).isSameAs(cut.get());
+        assertThat(controller.isLastStopRetryable()).isTrue();
+
+        SafeStopResult retried = controller.safeStop("operator stop: re-running a stop that was cut short");
+
+        assertThat(retried).isNotSameAs(cut.get());
+        assertThat(retried.tier()).isEqualTo(SafeStopResult.Tier.FRESH_HANDLE);
+        assertThat(retried.verified()).isTrue();
+        verify(quiet).stop();
+        verify(driveProvider, times(2)).open();
+        assertThat(controller.isLastStopRetryable()).isFalse();
+        assertThat(controller.safeStop("repeat")).isSameAs(retried);
+        verify(driveProvider, times(2)).open();
+    }
+
+    /**
+     * The other side of I2: a tier 2 that ran to its verify deadline over a silent fresh handle
+     * reached a verdict, so it is replayed, never re-run against the hardware.
+     */
+    @Test
+    void aTierTwoThatRanToItsVerifyDeadlineOverASilentDriveIsReplayedOnRepeat() {
+        var quick = retrying(new ArrayList<>(), Duration.ZERO);
+        quick.energize(d -> {
+        });
+        handleOpen = false;
+        Drive silent = quietDrive();
+        when(silent.getMotorSpeedValueAsRpm()).thenThrow(new DriveCommunicationException("no reply"));
+        when(silent.getControlParameters()).thenThrow(new DriveCommunicationException("no reply"));
+        when(driveProvider.open()).thenReturn(silent);
+
+        SafeStopResult first = quick.safeStop("silent fresh handle");
+
+        assertThat(first.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
+        assertThat(first.needsOperatorAttention()).isTrue();
+        assertThat(first.detail()).contains("the drive is not answering").doesNotContain("retries");
+        assertThat(quick.isLastStopRetryable()).isFalse();
+        assertThat(quick.safeStop("repeat from cleanup()")).isSameAs(first);
+        verify(driveProvider, times(1)).open();
+    }
+
+    /**
+     * A pending close sends nothing either: tier 3 is provisional, and once the port is free the
+     * next stop runs a fresh-handle stop.
+     */
+    @Test
+    void aPendingCloseTierThreeIsRetriedByTheNextStop() {
+        controller.energize(d -> {
+        });
+        handleOpen = false;
+        when(device.closeDriveHandle()).thenReturn(FrequencyInverterDevice.HandleClose.PENDING,
+                FrequencyInverterDevice.HandleClose.NONE);
+        Drive fresh = quietDrive();
+        when(driveProvider.open()).thenReturn(fresh);
+
+        SafeStopResult pending = controller.safeStop("old transfer still in flight");
+
+        assertThat(pending.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
+        assertThat(pending.detail()).contains("tier 2 (FRESH_HANDLE) not attempted")
+                .contains("the next safeStop of this run retries");
+        assertThat(controller.isLastStopRetryable()).isTrue();
+        verifyNoInteractions(driveProvider);
+
+        SafeStopResult retried = controller.safeStop("the port is free");
+
+        assertThat(retried.tier()).isEqualTo(SafeStopResult.Tier.FRESH_HANDLE);
+        assertThat(retried.verified()).isTrue();
+        verify(fresh).stop();
+        assertThat(controller.safeStop("repeat")).isSameAs(retried);
+        verify(driveProvider, times(1)).open();
+    }
+
+    /**
+     * A provisional result never overwrites a stop that reached a verdict while it ran: the caller
+     * whose tier 2 timed out on the lock gets the stop that ran, and the run keeps it.
+     */
+    @Test
+    @Timeout(value = 15, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aRetryableTierThreeNeverOverwritesAStopThatRanMeanwhile() throws Exception {
+        controller.energize(d -> {
+        });
+        handleOpen = false;
+        CountDownLatch waitingForLock = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            waitingForLock.countDown();
+            awaitQuietly(release);
+            throw new LifecycleLockTimeoutException("the frequency inverter's lifecycle lock was not free"
+                    + " within 2500 ms, held by connect() on thread 'dashboard-connect'");
+        }).when(device).runExclusive(any());
+        AtomicReference<SafeStopResult> timedOut = new AtomicReference<>();
+        Thread detector = new Thread(() -> timedOut.set(controller.safeStop("force sensor lost")));
+        detector.start();
+        assertThat(waitingForLock.await(5, TimeUnit.SECONDS)).isTrue();
+
+        // The connect left a working handle, and the runner's stop verifies over it meanwhile.
+        handleOpen = true;
+        SafeStopResult ran = controller.safeStop("test cleanup");
+        release.countDown();
+        detector.join(5_000);
+
+        assertThat(detector.isAlive()).isFalse();
+        assertThat(ran.tier()).isEqualTo(SafeStopResult.Tier.EXISTING_HANDLE);
+        assertThat(ran.verified()).isTrue();
+        assertThat(timedOut.get()).as("the overtaken caller reports the stop that ran").isSameAs(ran);
+        assertThat(controller.getLastStopResult()).isSameAs(ran);
+        assertThat(controller.isLastStopRetryable()).isFalse();
+        verifyNoInteractions(driveProvider);
+    }
+
+    /** Nor does a verify an interrupt cut short: a partial reading is no evidence against a proof. */
+    @Test
+    @Timeout(value = 15, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anInterruptedVerifyNeverOverwritesAStopThatVerifiedMeanwhile() throws Exception {
+        controller.energize(d -> {
+        });
+        handleOpen = false;
+        CountDownLatch firstRead = new CountDownLatch(1);
+        Drive turning = quietDrive();
+        when(turning.getMotorSpeedValueAsRpm()).thenAnswer(invocation -> {
+            firstRead.countDown();
+            return 500;
+        });
+        when(driveProvider.open()).thenReturn(turning);
+        AtomicReference<SafeStopResult> cut = new AtomicReference<>();
+        Thread runnerTeardown = new Thread(() -> cut.set(controller.safeStop("test cleanup")));
+        runnerTeardown.start();
+        assertThat(firstRead.await(5, TimeUnit.SECONDS)).isTrue();
+
+        handleOpen = true;
+        SafeStopResult verified = controller.safeStop("stop-fallback abort");
+        runnerTeardown.interrupt();
+        runnerTeardown.join(5_000);
+
+        assertThat(runnerTeardown.isAlive()).isFalse();
+        assertThat(verified.tier()).isEqualTo(SafeStopResult.Tier.EXISTING_HANDLE);
+        assertThat(verified.verified()).isTrue();
+        assertThat(cut.get()).isSameAs(verified);
+        assertThat(controller.getLastStopResult()).isSameAs(verified);
+        assertThat(controller.isLastStopRetryable()).isFalse();
+        verify(turning).stop();
     }
 
     /**
@@ -1198,8 +1392,8 @@ class MotorSafetyControllerTest {
      * first one's verify of a coasting motor holds the lifecycle lock past the bound. The second
      * reports tier 3 at the bound naming that tier 2 - a bounded false alarm, never a second session.
      * Here the first finishes a second after the bound, so its verified result is written last and
-     * is the one the run keeps; nothing orders the two writes when the first finishes right at the
-     * bound, which is why the false tier 3 is retryable.
+     * is the one the run keeps; had it finished first, the false tier 3, being retryable, would not
+     * have overwritten it (BL-228).
      */
     @Test
     @Timeout(value = 20, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -1249,16 +1443,286 @@ class MotorSafetyControllerTest {
         assertThat(second.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
         assertThat(second.detail())
                 .contains("tier 2 (FRESH_HANDLE) not attempted")
-                .contains("safe stop tier 2 on thread 'measurement-detector'");
+                // The holder is tier 2's worker, named after the caller that started it (BL-227).
+                .contains("safe stop tier 2 on thread 'safe-stop-tier2 for measurement-detector'");
         assertThat(detector.isAlive()).isFalse();
         assertThat(first.get().tier()).isEqualTo(SafeStopResult.Tier.FRESH_HANDLE);
         assertThat(first.get().verified()).isTrue();
         assertThat(stopper.getLastStopResult()).as("the run keeps the stop that ran").isSameAs(first.get());
+        assertThat(stopper.isLastStopRetryable()).isFalse();
         verify(fresh, times(1)).stop();
         assertThat(opens).as("the run's open and ONE tier-2 fresh handle").hasValue(2);
         assertThat(maxLive).as("sessions open on the drive at once").hasValue(1);
         assertThat(live).hasValue(0);
         real.disconnect();
+    }
+
+    // ---- tier 2 on a worker of its own, its caller's wait bounded (BL-227) --------------------------
+
+    /** The run's open goes through; the second, tier 2's, parks inside open() until released. */
+    private static final class OpenParkingProvider implements DriveProvider {
+        final AtomicInteger live = new AtomicInteger();
+        final AtomicInteger maxLive = new AtomicInteger();
+        final AtomicInteger opens = new AtomicInteger();
+        final CountDownLatch inOpen = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+
+        @Override
+        public Drive open() {
+            if (opens.incrementAndGet() == 2) {
+                inOpen.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            Drive next = trackedDrive(live);
+            maxLive.accumulateAndGet(live.incrementAndGet(), Math::max);
+            return next;
+        }
+    }
+
+    /** Over {@code real}, with a 300 ms verify and a 300 ms open retry window paused 100 ms. */
+    private static MotorSafetyController shortTierTwo(FrequencyInverterDevice real, DriveProvider provider) {
+        return new MotorSafetyController(deviceServiceFor(real), provider, new DriveLinkProperties(), 300,
+                Duration.ofMillis(300), Duration.ofMillis(100), Thread::sleep);
+    }
+
+    /** The bounds the docs state: 8500 ms to the fresh open's return, 9000 ms for the rest. */
+    @Test
+    void theCallersWaitForTierTwoIsBoundedByTheLockCloseRetryAndVerifyBounds() {
+        assertThat(controller.tier2OpenWaitMs()).isEqualTo(FrequencyInverterDevice.RUN_EXCLUSIVE_WAIT_MS
+                + DriveLane.STOP_DEADLINE_MILLIS + 3_000 + 500 + MotorSafetyController.TIER2_WAIT_SLACK_MS)
+                .isEqualTo(8_500);
+        assertThat(controller.tier2FinishWaitMs()).isEqualTo(DriveLane.STOP_DEADLINE_MILLIS + 5_000
+                + DriveLane.STOP_DEADLINE_MILLIS + MotorSafetyController.TIER2_WAIT_SLACK_MS)
+                .isEqualTo(9_000);
+    }
+
+    /**
+     * Over a REAL device: tier 2's own {@link DriveProvider#open()}, which the contract does not
+     * bound, does not return. The caller reports a provisional tier 3 at {@code tier2OpenWaitMs()}
+     * naming the step and the worker, while the worker keeps the open, the run's single session and
+     * the stop count: the latch cannot be cleared for a new run. Once the open returns, the worker
+     * sends its stop, verifies it and records that verdict over the provisional result.
+     */
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aTierTwoBlockedInItsOwnFreshOpenReportsAProvisionalTierThreeAtTheOpenBoundAndStopsWhenItReturns()
+            throws Exception {
+        var provider = new OpenParkingProvider();
+        var real = new FrequencyInverterDevice(provider);
+        var quick = shortTierTwo(real, provider);
+        real.connect();
+        quick.energize(d -> {
+        });
+        real.invalidateConnection();
+
+        var provisional = new AtomicReference<SafeStopResult>();
+        var tookMs = new AtomicLong();
+        Thread detector = Thread.ofPlatform().name("measurement-detector").start(() -> {
+            long started = System.nanoTime();
+            provisional.set(quick.safeStop("force sensor lost"));
+            tookMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        });
+        try {
+            assertThat(provider.inOpen.await(5, TimeUnit.SECONDS)).isTrue();
+            detector.join(quick.tier2OpenWaitMs() + 5_000);
+            assertThat(detector.isAlive()).isFalse();
+
+            assertThat(tookMs.get()).as("tier 3 at the open bound, not when open() returns")
+                    .isGreaterThanOrEqualTo(quick.tier2OpenWaitMs() - 1)
+                    .isLessThan(quick.tier2OpenWaitMs() + 1_500);
+            SafeStopResult result = provisional.get();
+            assertThat(result.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
+            assertThat(result.verified()).isFalse();
+            assertThat(result.needsOperatorAttention()).isTrue();
+            assertThat(result.motorWasEnergized()).isTrue();
+            assertThat(result.detail())
+                    .contains("tier 2 (FRESH_HANDLE) still inside DriveProvider#open() (attempt 1)")
+                    .contains("on thread 'safe-stop-tier2 for measurement-detector'")
+                    .contains("tier 2 did not finish within its bound")
+                    .contains("USE THE PHYSICAL E-STOP")
+                    .contains("Provisional")
+                    .doesNotContain("re-enumerated")
+                    .doesNotContain("verification aborted by interrupt");
+            assertThat(quick.getLastStopResult()).isSameAs(result);
+            assertThat(quick.isLastStopRetryable()).isTrue();
+            assertThat(provider.opens).as("the run's open and tier 2's, still inside it").hasValue(2);
+            assertThat(provider.maxLive).as("sessions open on the drive at once").hasValue(1);
+            // The worker still holds its stop: no new run may clear the latch and energize.
+            assertThatThrownBy(quick::clearStopLatch).isInstanceOf(IllegalStateException.class);
+            assertThat(quick.isStopLatched()).isTrue();
+        } finally {
+            provider.release.countDown();
+        }
+
+        await().atMost(Duration.ofSeconds(5)).until(() -> !quick.isLastStopRetryable());
+        SafeStopResult late = quick.getLastStopResult();
+        assertThat(late).isNotSameAs(provisional.get());
+        assertThat(late.tier()).isEqualTo(SafeStopResult.Tier.FRESH_HANDLE);
+        assertThat(late.verified()).isTrue();
+        assertThat(provider.opens).hasValue(2);
+        assertThat(provider.maxLive).hasValue(1);
+        assertThat(provider.live).as("tier 2 closed its fresh handle").hasValue(0);
+        assertThat(real.isDriveHandleOpen()).isFalse();
+        // Released only after the verdict is recorded, never stranded.
+        await().atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThatCode(quick::clearStopLatch).doesNotThrowAnyException());
+        real.disconnect();
+    }
+
+    /**
+     * Over a REAL device: a second stop caller behind a tier 2 parked in its own open joins nothing.
+     * It reports its own tier 3 at the lock bound, naming the worker and the caller that started it,
+     * opens no handle, and the first tier 2's later verdict is the one the run keeps.
+     */
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aSecondStopCallerBehindATierTwoBlockedInOpenReportsTierThreeAtTheLockBoundAndOpensNothing()
+            throws Exception {
+        var provider = new OpenParkingProvider();
+        var real = new FrequencyInverterDevice(provider);
+        var quick = shortTierTwo(real, provider);
+        real.connect();
+        quick.energize(d -> {
+        });
+        real.invalidateConnection();
+        Thread detector = Thread.ofPlatform().name("measurement-detector")
+                .start(() -> quick.safeStop("force sensor lost"));
+        try {
+            assertThat(provider.inOpen.await(5, TimeUnit.SECONDS)).isTrue();
+
+            long started = System.nanoTime();
+            SafeStopResult second = quick.safeStop("runner cleanup");
+            long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+
+            assertThat(tookMs).as("tier 3 at the lock bound")
+                    .isGreaterThanOrEqualTo(FrequencyInverterDevice.RUN_EXCLUSIVE_WAIT_MS - 1)
+                    .isLessThan(SAFE_STOP_LOCK_ESCALATION_BOUND_MS);
+            assertThat(second.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
+            assertThat(second.motorWasEnergized()).isTrue();
+            assertThat(second.detail())
+                    .contains("tier 2 (FRESH_HANDLE) not attempted")
+                    .contains("safe stop tier 2 on thread 'safe-stop-tier2 for measurement-detector'")
+                    .doesNotContain("verification aborted by interrupt");
+            assertThat(provider.opens).as("none by the second caller").hasValue(2);
+            assertThat(provider.maxLive).hasValue(1);
+            assertThat(detector.isAlive()).as("the first caller still waits on its tier 2's open").isTrue();
+        } finally {
+            provider.release.countDown();
+        }
+        detector.join(10_000);
+        assertThat(detector.isAlive()).isFalse();
+
+        await().atMost(Duration.ofSeconds(5)).until(() -> !quick.isLastStopRetryable());
+        assertThat(quick.getLastStopResult().tier()).isEqualTo(SafeStopResult.Tier.FRESH_HANDLE);
+        assertThat(quick.getLastStopResult().verified()).isTrue();
+        assertThat(provider.opens).hasValue(2);
+        assertThat(provider.maxLive).hasValue(1);
+        real.disconnect();
+    }
+
+    /**
+     * The caller's wait for tier 2's open is deaf to an operator Stop's interrupt, as the open itself
+     * is; once the open returned, the interrupt is forwarded and cuts the worker's verify short as it
+     * did on one thread (BL-228). The caller's flag is restored.
+     */
+    @Test
+    @Timeout(value = 20, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void anInterruptWhileTierTwoIsInsideItsOpenIsForwardedOnlyOnceTheOpenReturns() throws Exception {
+        var quick = new MotorSafetyController(deviceServiceFor(device), driveProvider, new DriveLinkProperties(),
+                5_000);
+        quick.energize(d -> {
+        });
+        handleOpen = false;
+        CountDownLatch inOpen = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Drive turning = quietDrive();
+        when(turning.getMotorSpeedValueAsRpm()).thenReturn(500);
+        when(driveProvider.open()).thenAnswer(invocation -> {
+            inOpen.countDown();
+            awaitQuietly(release);
+            return turning;
+        });
+        var result = new AtomicReference<SafeStopResult>();
+        var flagRestored = new AtomicBoolean();
+        Thread runnerTeardown = new Thread(() -> {
+            result.set(quick.safeStop("test cleanup"));
+            flagRestored.set(Thread.currentThread().isInterrupted());
+        });
+        runnerTeardown.start();
+        long releasedAt;
+        try {
+            assertThat(inOpen.await(5, TimeUnit.SECONDS)).isTrue();
+            runnerTeardown.interrupt();
+            Thread.sleep(300);
+            assertThat(runnerTeardown.isAlive()).as("the wait for the open is not cut short").isTrue();
+        } finally {
+            releasedAt = System.nanoTime();
+            release.countDown();
+        }
+        runnerTeardown.join(5_000);
+        long afterReleaseMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - releasedAt);
+
+        assertThat(runnerTeardown.isAlive()).isFalse();
+        assertThat(flagRestored).isTrue();
+        verify(driveProvider, times(1)).open();
+        verify(turning).stop();
+        assertThat(afterReleaseMs).as("the forwarded interrupt cut the 5 s verify short").isLessThan(2_000);
+        assertThat(result.get().tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
+        assertThat(result.get().detail())
+                .contains("tier 2 (FRESH_HANDLE) ran")
+                .contains("verification aborted by interrupt")
+                .contains("the next safeStop of this run retries");
+        assertThat(quick.isLastStopRetryable()).isTrue();
+    }
+
+    /**
+     * Past the open, every step is bounded on a gated plugin, and so is the caller's wait for them:
+     * a fresh stop() that does not return within {@code tier2FinishWaitMs()} is reported as a
+     * provisional tier 3 naming the step, and the worker records the stop's verdict once it does.
+     */
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aTierTwoStopThatOutlastsItsBoundIsReportedAtTheBoundAndRecordedWhenItReturns() throws Exception {
+        var quick = new MotorSafetyController(deviceServiceFor(device), driveProvider, new DriveLinkProperties(),
+                300);
+        quick.energize(d -> {
+        });
+        handleOpen = false;
+        CountDownLatch release = new CountDownLatch(1);
+        Drive fresh = quietDrive();
+        doAnswer(invocation -> {
+            release.await(30, TimeUnit.SECONDS);
+            return null;
+        }).when(fresh).stop();
+        when(driveProvider.open()).thenReturn(fresh);
+
+        SafeStopResult provisional;
+        long tookMs;
+        try {
+            long started = System.nanoTime();
+            provisional = quick.safeStop("drive handle died mid-run");
+            tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(tookMs).isGreaterThanOrEqualTo(quick.tier2FinishWaitMs() - 1)
+                .isLessThan(quick.tier2FinishWaitMs() + 1_500);
+        assertThat(provisional.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
+        assertThat(provisional.detail())
+                .contains("tier 2 (FRESH_HANDLE) still sending the stop and verifying it over the fresh handle")
+                .contains("tier 2 did not finish within its bound")
+                .contains("Provisional");
+        await().atMost(Duration.ofSeconds(5)).until(() -> !quick.isLastStopRetryable());
+        assertThat(quick.getLastStopResult().tier()).isEqualTo(SafeStopResult.Tier.FRESH_HANDLE);
+        assertThat(quick.getLastStopResult().verified()).isTrue();
+        verify(fresh).close();
+        await().atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThatCode(quick::clearStopLatch).doesNotThrowAnyException());
     }
 
     // ---- the driver-owned gate (BL-121/BL-122) ---------------------------------------------------

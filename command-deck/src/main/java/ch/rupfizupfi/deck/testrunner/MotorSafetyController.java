@@ -25,7 +25,12 @@ import java.security.CodeSource;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -65,6 +70,13 @@ public class MotorSafetyController {
      */
     static final Duration FRESH_OPEN_RETRY_WINDOW = Duration.ofMillis(3000);
     static final Duration FRESH_OPEN_RETRY_INTERVAL = Duration.ofMillis(500);
+
+    /**
+     * Slack on each of the stop caller's two waits for tier 2's worker ({@link #tier2OpenWaitMs},
+     * {@link #tier2FinishWaitMs}): the thread hand-off, the monitor after the lifecycle lock, and the
+     * overrun of the last verify poll.
+     */
+    static final long TIER2_WAIT_SLACK_MS = 1000;
 
     /** A pause between tier-2 open attempts; a test passes one that does not really sleep. */
     @FunctionalInterface
@@ -120,9 +132,10 @@ public class MotorSafetyController {
     private volatile SafeStopResult lastResult;
 
     /**
-     * True when {@link #lastResult} is a tier 2 that timed out on the device's lifecycle lock: it
-     * did nothing, so the next stop runs the ladder again rather than replaying it. Written with
-     * {@link #lastResult} under {@link #latchLock}.
+     * True when {@link #lastResult} is provisional: its tier 2 sent nothing (lifecycle lock timed
+     * out, old handle's close pending) or its verify was cut short by an interrupt. The next stop
+     * runs the ladder again rather than replaying it (I2). Written with {@link #lastResult} under
+     * {@link #latchLock}.
      */
     private boolean lastResultRetryable;
 
@@ -277,6 +290,17 @@ public class MotorSafetyController {
     /** How this run's last stop went, or null if none completed. Nulled by {@link #clearStopLatch()}. */
     public SafeStopResult getLastStopResult() {
         return lastResult;
+    }
+
+    /**
+     * True when this run's last stop is provisional and the next {@link #safeStop} re-runs the
+     * ladder instead of replaying it: an operator Stop whose interrupt cut the runner's stop short
+     * re-runs it from its own thread.
+     */
+    public boolean isLastStopRetryable() {
+        synchronized (latchLock) {
+            return lastResultRetryable;
+        }
     }
 
     /**
@@ -463,7 +487,7 @@ public class MotorSafetyController {
     /**
      * Stops the motor and verifies it stood still. Never throws, since callers use it from finally
      * blocks and emergency paths. Idempotent: an escalation already recorded for this run is replayed,
-     * except one whose tier 2 timed out on the device's lifecycle lock and so did nothing (I2).
+     * except a provisional one, whose tier 2 sent nothing or could not finish its check (I2).
      */
     public SafeStopResult safeStop(String reason) {
         boolean alreadyLatched;
@@ -522,7 +546,8 @@ public class MotorSafetyController {
                 // on the bus (OQ-50): nothing in software is left to try.
                 result = escalateToOperator(result.motorSpeedRpm(), false, wasEnergized,
                         result.detail(), "a fresh handle beside the transaction still in flight on the"
-                                + " existing one would be a second session on the drive (OQ-50)", false);
+                                + " existing one would be a second session on the drive (OQ-50)",
+                        Tier2Reach.NOT_ATTEMPTED, false);
             } else if (handleSuspect && !wasEnergized) {
                 // Nothing to talk to and no motor to chase.
                 nothingToStop = true;
@@ -532,21 +557,34 @@ public class MotorSafetyController {
                                 + result.detail() + ")");
             } else if (handleSuspect) {
                 String tier1Detail = result.detail();
-                var tier2 = stopWithFreshHandle(result.motorSpeedRpm(), wasEnergized);
+                var tier2 = stopWithFreshHandle(
+                        new Tier2Run(reason, previous, tier1Detail, result.motorSpeedRpm(), wasEnergized));
                 result = tier2.result();
                 retryable = tier2.retryable();
                 if (!result.verified()) {
                     result = escalateToOperator(result.motorSpeedRpm(), tier2.responsive(),
-                            wasEnergized, tier1Detail, result.detail(), !tier2.notAttempted());
+                            wasEnergized, tier1Detail, result.detail(), tier2.reach(), retryable);
                 }
             }
         } catch (Throwable t) {
-            // Last resort: even the tier dispatch must not propagate.
+            // Last resort: even the tier dispatch must not propagate. Replayed: re-running a broken
+            // dispatch would only fail again.
+            retryable = false;
             logger.error("safeStop failed unexpectedly, motor state unknown, use the physical E-stop", t);
             result = new SafeStopResult(SafeStopResult.Tier.NONE, false, false, wasEnergized, null,
                     "safeStop failed unexpectedly: " + t);
         }
 
+        return record(reason, previous, result, retryable, nothingToStop);
+    }
+
+    /**
+     * Logs a stop's result and records it as the run's last, unless it is provisional and a stop
+     * that reached a verdict was recorded since {@code previous}, which is then returned instead.
+     * Shared by {@link #performStop} and a tier-2 worker that outlived its caller's wait.
+     */
+    private SafeStopResult record(String reason, SafeStopResult previous, SafeStopResult result,
+                                  boolean retryable, boolean nothingToStop) {
         if (nothingToStop) {
             logger.debug("safeStop({}) had nothing to stop: {}", reason, result.detail());
         } else if (result.verified()) {
@@ -567,6 +605,13 @@ public class MotorSafetyController {
             frequencyInverter.linkLossStopDelivered();
         }
         synchronized (latchLock) {
+            if (retryable && lastResult != null && lastResult != previous && !lastResultRetryable) {
+                // A stop that reached a verdict was recorded while this one ran: a result that sent
+                // nothing or could not finish its check is no evidence against it.
+                logger.info("safeStop({}) result not recorded, a stop that ran meanwhile is kept (tier {}): {}",
+                        reason, lastResult.tier(), result.detail());
+                return lastResult;
+            }
             lastResult = result;
             lastResultRetryable = retryable;
         }
@@ -613,13 +658,183 @@ public class MotorSafetyController {
     /**
      * Tier 2: the existing handle is dead or lying. Drop it and enumerate the drive fresh.
      * <p>
+     * Runs on a worker thread of its own, and the caller waits for it in two bounded phases
+     * (BL-227): until its fresh open returned, at most {@link #tier2OpenWaitMs}, then until its stop,
+     * verify and close ended, at most {@link #tier2FinishWaitMs}. {@link DriveProvider#open()} is not
+     * bounded by the contract, and an open given up mid-enumeration could leave a second session
+     * (OQ-50), so the worker is never abandoned: past a bound the caller reports a provisional tier 3
+     * naming the step, while the worker keeps the lifecycle lock, the monitor and its own count in
+     * {@link #stopsInProgress} until it has recorded its result. No {@code connect()} and no new run's
+     * energize can land meanwhile.
+     * <p>
+     * An interrupt of the caller is forwarded to the worker once its open returned, so an operator
+     * Stop cuts the verify short as it did on one thread (BL-228); one that arrives while the open is
+     * still running is forwarded only if the caller keeps waiting, so an abandoned worker verifies to
+     * a verdict. The caller's flag is restored either way.
+     */
+    private TierOutcome stopWithFreshHandle(Tier2Run run) {
+        synchronized (latchLock) {
+            stopsInProgress++;
+        }
+        Thread worker;
+        try {
+            worker = Thread.ofPlatform().daemon()
+                    .name("safe-stop-tier2 for " + Thread.currentThread().getName())
+                    .start(() -> runTier2(run));
+        } catch (Throwable t) {
+            synchronized (latchLock) {
+                stopsInProgress--;
+            }
+            throw t;
+        }
+
+        long started = System.nanoTime();
+        boolean interrupted = false;
+        try {
+            long openDeadline = started + TimeUnit.MILLISECONDS.toNanos(tier2OpenWaitMs());
+            boolean openReturned;
+            while (true) {
+                try {
+                    openReturned = run.openReturned.await(Math.max(0, openDeadline - System.nanoTime()),
+                            TimeUnit.NANOSECONDS);
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (!openReturned) {
+                return abandon(run, worker, started);
+            }
+
+            long finishDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(tier2FinishWaitMs());
+            boolean forwarded = false;
+            while (true) {
+                if (interrupted && !forwarded) {
+                    worker.interrupt();
+                    forwarded = true;
+                }
+                try {
+                    return run.outcome.get(Math.max(0, finishDeadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (TimeoutException e) {
+                    return abandon(run, worker, started);
+                } catch (ExecutionException e) {
+                    throw rethrow(e.getCause());
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /**
+     * How long a stop caller waits for tier 2's fresh open to return: the lifecycle lock, the old
+     * handle's close bound, the open retry window and one retry pause, plus slack. 8500 ms in
+     * production.
+     */
+    long tier2OpenWaitMs() {
+        return FrequencyInverterDevice.RUN_EXCLUSIVE_WAIT_MS + DriveLane.STOP_DEADLINE_MILLIS
+                + freshOpenRetryWindow.toMillis() + freshOpenRetryInterval.toMillis() + TIER2_WAIT_SLACK_MS;
+    }
+
+    /**
+     * Then for the rest of tier 2, each step bounded on a gated plugin: the stop's deadline, the
+     * verify, the fresh handle's close bound, plus slack. 9000 ms in production.
+     */
+    long tier2FinishWaitMs() {
+        return DriveLane.STOP_DEADLINE_MILLIS + verifyDeadlineMs + DriveLane.STOP_DEADLINE_MILLIS
+                + TIER2_WAIT_SLACK_MS;
+    }
+
+    /** The caller's bound expired: leave the worker running, unless it finished as the wait ended. */
+    private TierOutcome abandon(Tier2Run run, Thread worker, long startedNanos) {
+        if (!run.outcome.cancel(false)) {
+            try {
+                return run.outcome.join();
+            } catch (CompletionException e) {
+                throw rethrow(e.getCause());
+            }
+        }
+        return TierOutcome.inFlight(run.previousSpeed, run.wasEnergized, "still " + run.step + " on thread '"
+                + worker.getName() + "' after " + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos)
+                + " ms; DriveProvider#open() is not bounded by the contract and a vendor open given up"
+                + " mid-enumeration could leave a second session (OQ-50), so tier 2 is not abandoned: it keeps"
+                + " the lifecycle lock and this run's stop latch, sends its stop when it gets there and"
+                + " records its own result");
+    }
+
+    private static RuntimeException rethrow(Throwable cause) {
+        if (cause instanceof RuntimeException r) {
+            throw r;
+        }
+        if (cause instanceof Error e) {
+            throw e;
+        }
+        throw new IllegalStateException(cause);
+    }
+
+    /**
+     * The worker's whole life. Hands its outcome to the caller, or records it itself when the caller
+     * stopped waiting, and only then releases its count in {@link #stopsInProgress}.
+     */
+    private void runTier2(Tier2Run run) {
+        TierOutcome tier = null;
+        Throwable failure = null;
+        try {
+            tier = stopWithFreshHandleOnWorker(run);
+        } catch (Throwable t) {
+            failure = t;
+        } finally {
+            run.openReturned.countDown();
+        }
+        try {
+            boolean handedOver = failure == null ? run.outcome.complete(tier) : run.outcome.completeExceptionally(failure);
+            if (!handedOver) {
+                recordAbandoned(run, tier, failure);
+            }
+        } catch (Throwable t) {
+            logger.error("tier 2 of safeStop({}) could not record its result, motor state unknown, use the"
+                    + " physical E-stop", run.reason, t);
+        } finally {
+            synchronized (latchLock) {
+                stopsInProgress--;
+            }
+        }
+    }
+
+    /** As {@link #performStop} would have, for a tier 2 its caller already reported as tier 3. */
+    private void recordAbandoned(Tier2Run run, TierOutcome tier, Throwable failure) {
+        SafeStopResult result;
+        boolean retryable;
+        if (failure != null) {
+            logger.error("safeStop failed unexpectedly, motor state unknown, use the physical E-stop", failure);
+            result = new SafeStopResult(SafeStopResult.Tier.NONE, false, false, run.wasEnergized, null,
+                    "safeStop failed unexpectedly: " + failure);
+            retryable = false;
+        } else {
+            result = tier.result();
+            retryable = tier.retryable();
+            if (!result.verified()) {
+                result = escalateToOperator(result.motorSpeedRpm(), tier.responsive(), run.wasEnergized,
+                        run.tier1Detail, result.detail(), tier.reach(), retryable);
+            }
+        }
+        logger.warn("tier 2 of safeStop({}) finished after its caller reported a provisional tier 3",
+                run.reason);
+        record(run.reason, run.previous, result, retryable, false);
+    }
+
+    /**
      * Waits for the device's lifecycle lock at most
      * {@link FrequencyInverterDevice#RUN_EXCLUSIVE_WAIT_MS}: past it tier 2 is not attempted and
      * touches no handle, since anything it opened or closed outside the lock could be a second
-     * session (OQ-50). That outcome is retryable: the holder may be a {@code connect()} that leaves
-     * a working handle for the next stop's tier 1.
+     * session (OQ-50). That outcome is retryable (I2): the holder may be a {@code connect()} that
+     * leaves a working handle for the next stop's tier 1.
      */
-    private TierOutcome stopWithFreshHandle(Integer previousSpeed, boolean wasEnergized) {
+    private TierOutcome stopWithFreshHandleOnWorker(Tier2Run run) {
         var tier = new AtomicReference<TierOutcome>();
         try {
             // Exclusive from the old handle's close to the lost mark: a Device.connect() anywhere in
@@ -629,20 +844,21 @@ public class MotorSafetyController {
             // result.
             frequencyInverter.runExclusive(() -> {
                 try {
-                    tier.set(stopWithFreshHandleExclusively(previousSpeed, wasEnergized));
+                    tier.set(stopWithFreshHandleExclusively(run));
                 } finally {
+                    run.step = "marking the old connection lost";
                     frequencyInverter.invalidateConnection();
                 }
             });
         } catch (LifecycleLockTimeoutException e) {
-            return TierOutcome.lockTimedOut(previousSpeed, wasEnergized, e.getMessage()
+            return TierOutcome.lockTimedOut(run.previousSpeed, run.wasEnergized, e.getMessage()
                     + ", so no fresh handle was opened and nothing was closed or marked lost outside it"
-                    + " (OQ-50); the next safeStop of this run retries");
+                    + " (OQ-50)");
         }
         return tier.get();
     }
 
-    private TierOutcome stopWithFreshHandleExclusively(Integer previousSpeed, boolean wasEnergized) {
+    private TierOutcome stopWithFreshHandleExclusively(Tier2Run run) {
         var commandProblems = new AtomicReference<>("");
         var outcome = new AtomicReference<VerifyOutcome>();
         var portStillHeld = new AtomicBoolean();
@@ -653,16 +869,23 @@ public class MotorSafetyController {
             // the old handle's transfer is still in flight, and a fresh handle beside it would be a
             // second session - and would let that transfer, an energizing write perhaps, land after
             // the fresh stop (BL-135).
+            run.step = "closing the old handle";
             if (frequencyInverter.closeDriveHandle() == FrequencyInverterDevice.HandleClose.PENDING) {
                 portStillHeld.set(true);
             } else {
                 Drive fresh = null;
                 try {
-                    fresh = openFreshHandle();
+                    try {
+                        fresh = openFreshHandle(run);
+                    } finally {
+                        run.openReturned.countDown();
+                    }
+                    run.step = "sending the stop and verifying it over the fresh handle";
                     commandProblems.set(commandStop(fresh));
                     outcome.set(verifyStopped(fresh));
                 } finally {
                     if (fresh != null) {
+                        run.step = "closing the fresh handle";
                         try {
                             fresh.close();
                         } catch (DriveClosePendingException e) {
@@ -678,13 +901,13 @@ public class MotorSafetyController {
             logger.warn("stop over a freshly enumerated drive handle failed", t);
             var partial = outcome.get();
             Integer lastSpeed = partial == null || partial.lastSpeed() == null
-                    ? previousSpeed : partial.lastSpeed();
-            return TierOutcome.unresponsive(SafeStopResult.Tier.FRESH_HANDLE, lastSpeed, wasEnergized,
+                    ? run.previousSpeed : partial.lastSpeed();
+            return TierOutcome.unresponsive(SafeStopResult.Tier.FRESH_HANDLE, lastSpeed, run.wasEnergized,
                     "fresh handle failed: " + t);
         }
 
         if (portStillHeld.get()) {
-            return TierOutcome.notAttempted(previousSpeed, wasEnergized, "the existing handle's transaction"
+            return TierOutcome.notAttempted(run.previousSpeed, run.wasEnergized, "the existing handle's transaction"
                     + " is still in flight after the " + DriveLane.STOP_DEADLINE_MILLIS + " ms close bound,"
                     + " so no fresh handle was opened beside it (OQ-50); the stops queued on it go out"
                     + " when that transaction ends, and its port is closed no later than the next"
@@ -693,23 +916,26 @@ public class MotorSafetyController {
 
         // Left without a handle, so every later withDrive fails fast with DriveUnavailableException.
         return describe(SafeStopResult.Tier.FRESH_HANDLE, "fresh handle",
-                commandProblems.get(), outcome.get(), previousSpeed, wasEnergized);
+                commandProblems.get(), outcome.get(), run.previousSpeed, run.wasEnergized);
     }
 
     /**
      * Tier 2's open, after the old handle's close returned: an open that finds no drive on USB
      * ({@link DriveLinkDownException}) is retried every {@link #freshOpenRetryInterval} for
      * {@link #freshOpenRetryWindow}, since a drive that dropped off the bus re-enumerates only once
-     * nothing holds its old handle. Any other failure ends the tier at once. Deaf to interrupts like
-     * the lifecycle-lock wait - an operator Stop must not cut a stop short - and restores the flag.
+     * nothing holds its old handle. Any other failure ends the tier at once. The window caps only the
+     * retries: an open in progress runs as long as the vendor takes, which its caller's wait bounds
+     * instead ({@link #tier2OpenWaitMs}). Deaf to interrupts like the lifecycle-lock wait - an
+     * operator Stop must not cut a stop short - and restores the flag.
      */
-    private Drive openFreshHandle() {
+    private Drive openFreshHandle(Tier2Run run) {
         long deadline = System.nanoTime() + freshOpenRetryWindow.toNanos();
         boolean interrupted = false;
         int attempts = 0;
         try {
             while (true) {
                 attempts++;
+                run.step = "inside DriveProvider#open() (attempt " + attempts + ")";
                 try {
                     Drive opened = driveProvider.open();
                     if (attempts > 1) {
@@ -724,6 +950,7 @@ public class MotorSafetyController {
                     logger.warn("tier 2 open attempt {} found no drive on USB, retrying in {} ms: {}",
                             attempts, freshOpenRetryInterval.toMillis(), e.getMessage());
                 }
+                run.step = "pausing between open attempts";
                 try {
                     sleeper.sleep(freshOpenRetryInterval);
                 } catch (InterruptedException e) {
@@ -740,23 +967,35 @@ public class MotorSafetyController {
     /**
      * Tier 3: nothing in software could confirm a stop, so it only logs. The hardware kill line it
      * would pull is a paired task in {@code safety-and-recovery.md}.
+     *
+     * @param retryable tier 2 sent nothing, did not finish within its caller's bound, or its verify
+     *                  was cut short, so the result is provisional
      */
     private SafeStopResult escalateToOperator(Integer lastSpeed, boolean tier2Responsive,
                                               boolean wasEnergized, String tier1Detail,
-                                              String tier2Detail, boolean tier2Ran) {
+                                              String tier2Detail, Tier2Reach tier2, boolean retryable) {
         // Name every tier and what it did, so a post-incident trace reads the whole ladder from one line.
         String detail = "tier 1 (EXISTING_HANDLE) ran and reported: " + tier1Detail
-                + (tier2Ran
-                ? " | tier 2 (FRESH_HANDLE) ran, re-enumerated the drive and reported: " + tier2Detail
-                + " | tier 3 (operator escalation): both software stop tiers failed"
-                : " | tier 2 (FRESH_HANDLE) not attempted: " + tier2Detail
-                + " | tier 3 (operator escalation): tier 1 failed and tier 2 could not run")
+                + switch (tier2) {
+            case RAN -> " | tier 2 (FRESH_HANDLE) ran, re-enumerated the drive and reported: " + tier2Detail
+                    + " | tier 3 (operator escalation): both software stop tiers failed";
+            case NOT_ATTEMPTED -> " | tier 2 (FRESH_HANDLE) not attempted: " + tier2Detail
+                    + " | tier 3 (operator escalation): tier 1 failed and tier 2 could not run";
+            case IN_FLIGHT -> " | tier 2 (FRESH_HANDLE) " + tier2Detail
+                    + " | tier 3 (operator escalation): tier 1 failed and tier 2 did not finish within its bound";
+        }
                 + ", motor may still be "
                 + "running - USE THE PHYSICAL E-STOP. The drive does NOT stop by itself: its link-loss "
                 + "stop does not supervise the USB link (observed on the bench 2026-10-19, OQ-85), and "
-                + "nothing on the drive reacts to loss of the load cell.";
+                + "nothing on the drive reacts to loss of the load cell."
+                + (retryable ? " Provisional: tier 2 sent nothing or did not finish its check, so the next"
+                + " safeStop of this run retries." : "");
         logger.error("safeStop escalated to the operator after {}. Last measured motor speed: {} rpm. {}",
-                tier2Ran ? "both software tiers ran" : "tier 1 failed and tier 2 could not run",
+                switch (tier2) {
+                    case RAN -> "both software tiers ran";
+                    case NOT_ATTEMPTED -> "tier 1 failed and tier 2 could not run";
+                    case IN_FLIGHT -> "tier 1 failed and tier 2 did not finish within its bound";
+                },
                 lastSpeed, detail);
         // Tier 2's responsiveness, so the caller can tell a talking drive from a silent one.
         return new SafeStopResult(SafeStopResult.Tier.OPERATOR_ESCALATION, false, tier2Responsive,
@@ -968,16 +1207,54 @@ public class MotorSafetyController {
         }
     }
 
+    /** How far tier 2 got, for tier 3's wording. */
+    private enum Tier2Reach { RAN, NOT_ATTEMPTED, IN_FLIGHT }
+
+    /**
+     * One tier 2, handed from its caller to its worker thread ({@link #stopWithFreshHandle}): what
+     * the worker needs to stop and, if its caller stops waiting, to record the result itself.
+     */
+    private static final class Tier2Run {
+        final String reason;
+        /** The run's last result when the caller's stop began, for {@link #record}'s rule. */
+        final SafeStopResult previous;
+        final String tier1Detail;
+        final Integer previousSpeed;
+        final boolean wasEnergized;
+        /** Counted down once the fresh open returned or tier 2 ended without one. */
+        final CountDownLatch openReturned = new CountDownLatch(1);
+        /** Completed by the worker, or cancelled by a caller that stopped waiting. */
+        final CompletableFuture<TierOutcome> outcome = new CompletableFuture<>();
+        /** Where the worker is, for the caller's tier 3. */
+        volatile String step = "waiting for the lifecycle lock";
+
+        Tier2Run(String reason, SafeStopResult previous, String tier1Detail, Integer previousSpeed,
+                 boolean wasEnergized) {
+            this.reason = reason;
+            this.previous = previous;
+            this.tier1Detail = tier1Detail;
+            this.previousSpeed = previousSpeed;
+            this.wasEnergized = wasEnergized;
+        }
+    }
+
     /**
      * A tier result plus the flags that gate escalation: responsive or interrupted means "do not tear
-     * down the USB"; wedged (tier 1) and notAttempted (tier 2) mean tier 2 sent nothing; retryable
-     * means the next stop runs the ladder again instead of replaying this result.
+     * down the USB"; wedged (tier 1) and notAttempted (tier 2) mean tier 2 sent nothing; inFlight
+     * means tier 2 is still running past its caller's bound; retryable means a tier 2 that sent
+     * nothing, is still in flight or whose verify an interrupt cut short, so the next stop runs the
+     * ladder again instead of replaying this result. Only tier 2's flag is read: tier 1 is never
+     * replayed.
      */
     private record TierOutcome(SafeStopResult result, boolean responsive, boolean interrupted,
-                               boolean wedged, boolean notAttempted, boolean retryable) {
+                               boolean wedged, boolean notAttempted, boolean inFlight, boolean retryable) {
 
         TierOutcome(SafeStopResult result, boolean responsive, boolean interrupted) {
-            this(result, responsive, interrupted, false, false, false);
+            this(result, responsive, interrupted, false, false, false, interrupted);
+        }
+
+        Tier2Reach reach() {
+            return inFlight ? Tier2Reach.IN_FLIGHT : notAttempted ? Tier2Reach.NOT_ATTEMPTED : Tier2Reach.RAN;
         }
 
         /** Tier 2 sent nothing: the old handle still holds the port, so no fresh one was opened. */
@@ -985,7 +1262,7 @@ public class MotorSafetyController {
             return new TierOutcome(
                     new SafeStopResult(SafeStopResult.Tier.FRESH_HANDLE, false, false, wasEnergized,
                             lastSpeed, detail),
-                    false, false, false, true, false);
+                    false, false, false, true, false, true);
         }
 
         /** Tier 2 sent nothing: the device's lifecycle lock was not free within its bound. */
@@ -993,7 +1270,15 @@ public class MotorSafetyController {
             return new TierOutcome(
                     new SafeStopResult(SafeStopResult.Tier.FRESH_HANDLE, false, false, wasEnergized,
                             lastSpeed, detail),
-                    false, false, false, true, true);
+                    false, false, false, true, false, true);
+        }
+
+        /** Tier 2's worker is still running past its caller's bound; it records its own result. */
+        static TierOutcome inFlight(Integer lastSpeed, boolean wasEnergized, String detail) {
+            return new TierOutcome(
+                    new SafeStopResult(SafeStopResult.Tier.FRESH_HANDLE, false, false, wasEnergized,
+                            lastSpeed, detail),
+                    false, false, false, false, true, true);
         }
 
         static TierOutcome unresponsive(SafeStopResult.Tier tier, Integer lastSpeed,
@@ -1012,7 +1297,7 @@ public class MotorSafetyController {
             return new TierOutcome(
                     new SafeStopResult(SafeStopResult.Tier.EXISTING_HANDLE, false, false, wasEnergized,
                             null, detail),
-                    false, false, true, false, false);
+                    false, false, true, false, false, false);
         }
     }
 }

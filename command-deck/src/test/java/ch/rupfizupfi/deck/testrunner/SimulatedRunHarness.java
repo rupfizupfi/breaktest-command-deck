@@ -9,6 +9,7 @@ import ch.rupfizupfi.deck.data.Setting;
 import ch.rupfizupfi.deck.data.SettingRepository;
 import ch.rupfizupfi.deck.data.TestParameter;
 import ch.rupfizupfi.deck.data.TestResult;
+import ch.rupfizupfi.deck.data.TestResultRepository;
 import ch.rupfizupfi.deck.data.TestType;
 import ch.rupfizupfi.deck.device.DeviceService;
 import ch.rupfizupfi.deck.device.api.Drive;
@@ -138,6 +139,9 @@ abstract class SimulatedRunHarness {
     SettingRepository settings;
     @MockitoSpyBean
     SuckService suckService;
+    /** Here rather than in a scenario, so the context stays shared: the database outage scenario. */
+    @MockitoSpyBean
+    TestResultRepository testResults;
 
     @Autowired
     TestRunnerFactory testRunnerFactory;
@@ -163,6 +167,8 @@ abstract class SimulatedRunHarness {
     EntityManager entityManager;
     @Autowired
     ObjectMapper objectMapper;
+    @Autowired
+    StartupRecoveryRunner startupRecovery;
 
     /** Run-log lines as broadcast on {@code /topic/logs}, for waiting on; the golden reads the file. */
     private final List<String> broadcastLog = new ArrayList<>();
@@ -177,7 +183,12 @@ abstract class SimulatedRunHarness {
     }
 
     @BeforeEach
-    void prepareBench() {
+    void prepareBench() throws InterruptedException {
+        // The context's orphan sweep runs on its own thread; resetting the gate under it would let a
+        // scenario's run start first and be swept ABORTED.
+        assertThat(startupRecovery.awaitSwept(STATE_TIMEOUT_MS))
+                .as("the boot's orphan sweep finished before the scenario")
+                .isTrue();
         faults.clearAll();
         drive.reset();
         stream.reset();

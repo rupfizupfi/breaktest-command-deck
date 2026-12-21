@@ -20,7 +20,6 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -36,22 +35,31 @@ import java.util.concurrent.locks.LockSupport;
  * <p>
  * Dispatch order: the STOP queue, then the active {@linkplain LinkedGroup linked group}'s next call
  * (nothing but STOP may run while a group is open), then the earliest {@link DriveLane} with work,
- * first-in first-out within a lane. The STOP queue is lock-free, so submitting a stop never waits
- * for a submitter of other work; the stop then waits for at most the transaction already in flight,
- * since nothing aborts a transfer.
+ * first-in first-out within a lane. Submitting a stop takes the scheduler's lock, which guards queue
+ * bookkeeping only, so a stop waits only for other threads' bookkeeping under it - never for a
+ * transaction, a completion or caller code - then for the transaction already in flight, since
+ * nothing aborts a transfer.
  * <p>
- * Every request carries its lane's deadline from submission. One that is still queued at its
- * deadline is never sent - except a stop, which is idempotent and fail-safe, so it still goes out
- * once the transaction ahead of it ends; one in flight at its deadline fails its future while the
- * I/O thread keeps waiting for the transport. Either way the caller sees
- * {@link DriveDeadlineException}.
+ * Every request carries its lane's deadline, a stop from the moment it is queued and any other
+ * request from submission. One that is still queued at its deadline is never sent - except a stop,
+ * which is idempotent and fail-safe, so it still goes out once the transaction ahead of it ends;
+ * one in flight at its deadline fails its future while the I/O thread keeps waiting for the
+ * transport. Either way the caller sees {@link DriveDeadlineException}. Only a throwable that ends
+ * the I/O thread outside any transaction - an Error, or a failure in this class's own code - drops a
+ * queued stop; its caller is told the handle stopped dispatching, with that throwable as the
+ * cause, unless the stop's deadline had already failed it. It never reaches {@link #close()}: it
+ * goes to the I/O thread's uncaught handler, and the port still closes.
  * <p>
- * Every STOP submission bumps the {@linkplain #stopEpoch() stop epoch}. A CONTROL or SETPOINT
- * request submitted before a stop, and every call of a group fenced on an older epoch, fails with
- * {@link StaleStopEpochException} instead of running after it. A stop dispatched while a group is
- * open cuts that group short whatever epoch it was fenced on, so a group never outlives a stop. A
- * stop is never refused for coming from a group's own thread; anything else that thread submits
- * outside its group is refused until it closes the group, even once a stop has cut it.
+ * A STOP submission checks that the handle is open, bumps the {@linkplain #stopEpoch() stop epoch}
+ * and queues the stop in one step under the lock, and the I/O thread takes a queued stop in the
+ * same locked step that would otherwise pick other work. So whatever was stamped with the new epoch
+ * goes out after the stop, and a stop refused because the handle is closed moves no epoch: the
+ * epoch counts exactly the stops queued. A CONTROL or SETPOINT request submitted before a stop, and
+ * every call of a group fenced on an older epoch, fails with {@link StaleStopEpochException}
+ * instead of running after it. A stop dispatched while a group is open cuts that group short, so a
+ * group never outlives a stop. A stop is never refused for coming from a group's own thread;
+ * anything else that thread submits outside its group is refused until it closes the group, even
+ * once a stop has cut it.
  * <p>
  * Futures from {@link #submit} complete on virtual threads this scheduler starts, never on the I/O
  * thread, so a dependent stage cannot stall the bus. A synchronous {@link #call} waits for the
@@ -89,10 +97,16 @@ public final class TransactionScheduler {
     /** What {@link #lastAct} threw, until the first {@link #close()} that sees the I/O thread ended reports it. */
     private final AtomicReference<Throwable> lastActFailure = new AtomicReference<>();
     private final Executor completions;
+    /** Bumped under {@link #lock}, in the step that queues the stop; read anywhere. */
     private final AtomicLong stopEpoch = new AtomicLong();
-    private final ConcurrentLinkedQueue<Entry<?>> stopQueue = new ConcurrentLinkedQueue<>();
 
+    /**
+     * Guards queue bookkeeping only. A stop submission takes it, so no transaction, completion or
+     * caller code may ever run while holding it.
+     */
     private final Object lock = new Object();
+    /** Guarded by {@link #lock}. */
+    private final ArrayDeque<Entry<?>> stopQueue = new ArrayDeque<>();
     /** Guarded by {@link #lock}. */
     private final Map<DriveLane, ArrayDeque<Entry<?>>> lanes = new EnumMap<>(DriveLane.class);
     /** Written under {@link #lock}; volatile for the idle park. */
@@ -102,11 +116,19 @@ public final class TransactionScheduler {
      * running a group body, cut or abandoned or not, they may submit nothing but a stop outside it.
      */
     private final Set<Thread> groupOwners = ConcurrentHashMap.newKeySet();
+    /** Written under {@link #lock}. */
     private volatile boolean closed;
-    /** Set by the I/O thread once it has sent the last queued stop; a stop queued later fails. */
-    private volatile boolean terminated;
-    /** Test seam: runs between a stop's epoch bump and its enqueue. */
+    /** Test seam: runs under the lock between a stop's epoch bump and its enqueue. */
     private volatile Runnable afterStopEpochBump = () -> {
+    };
+    /** Test seam: runs on the I/O thread with an entry in hand, outside the lock. */
+    private volatile Runnable beforeDispatch = () -> {
+    };
+    /** Test seam: runs on the I/O thread under the lock, between finding no stop and picking lane work. */
+    private volatile Runnable afterStopPollLocked = () -> {
+    };
+    /** Test seam: runs on the I/O thread outside the lock, between a group admission's epoch check and admit(). */
+    private volatile Runnable beforeAdmit = () -> {
     };
 
     /**
@@ -164,16 +186,38 @@ public final class TransactionScheduler {
         return groupOwners.contains(Thread.currentThread());
     }
 
-    /** Test seam: {@code hook} runs on the submitting thread after a stop's epoch bump, before its enqueue. */
+    /**
+     * Test seam: {@code hook} runs on the submitting thread after a stop's epoch bump, before its
+     * enqueue, holding the scheduler's lock. It may submit from its own thread or sleep, but must
+     * not wait for another thread that uses this scheduler.
+     */
     void afterStopEpochBump(Runnable hook) {
         afterStopEpochBump = hook;
+    }
+
+    /** Test seam: {@code hook} runs on the I/O thread with an entry in hand, before dispatching it. */
+    void beforeDispatch(Runnable hook) {
+        beforeDispatch = hook;
+    }
+
+    /**
+     * Test seam: {@code hook} runs on the I/O thread holding the scheduler's lock, once it found the
+     * stop queue empty and before it picks lane work. It must not wait for anything that needs the lock.
+     */
+    void afterStopPollLocked(Runnable hook) {
+        afterStopPollLocked = hook;
+    }
+
+    /** Test seam: {@code hook} runs on the I/O thread, outside the lock, just before a group's admission. */
+    void beforeAdmit(Runnable hook) {
+        beforeAdmit = hook;
     }
 
     // ---- submission ---------------------------------------------------------------------------
 
     /**
-     * Queues {@code work} in {@code lane}. A STOP submission bumps the stop epoch before it is
-     * queued.
+     * Queues {@code work} in {@code lane}. A STOP submission bumps the stop epoch in the step that
+     * queues it.
      *
      * @throws IllegalStateException if the scheduler is closed, or the caller has a linked group
      *                               open and must use the group's drive instead - never for a
@@ -231,19 +275,23 @@ public final class TransactionScheduler {
     }
 
     private <T> Entry<T> enqueue(Entry<T> entry) {
-        if (closed) {
-            throw closedException(entry.operation);
-        }
-        entry.raw.orTimeout(deadlines.of(entry.lane).toNanos(), TimeUnit.NANOSECONDS);
         if (entry.lane == DriveLane.STOP) {
-            stopEpoch.incrementAndGet();
-            afterStopEpochBump.run();
-            stopQueue.add(entry);
-            if (terminated) {
-                // The I/O thread may have drained the queue for the last time before the add.
-                fail(entry, closedBeforeSent(entry));
+            // Only this locked check decides a race with close(), in the step that bumps the epoch.
+            synchronized (lock) {
+                if (closed) {
+                    throw closedException(entry.operation);
+                }
+                stopEpoch.incrementAndGet();
+                afterStopEpochBump.run();
+                stopQueue.add(entry);
             }
+            // Armed once queued: a queued stop goes out, as its deadline failure tells its caller.
+            entry.raw.orTimeout(deadlines.stop().toNanos(), TimeUnit.NANOSECONDS);
         } else {
+            if (closed) {
+                throw closedException(entry.operation);
+            }
+            entry.raw.orTimeout(deadlines.of(entry.lane).toNanos(), TimeUnit.NANOSECONDS);
             synchronized (lock) {
                 if (closed) {
                     throw closedException(entry.operation);
@@ -360,44 +408,49 @@ public final class TransactionScheduler {
     // ---- the I/O thread -----------------------------------------------------------------------
 
     private void ioLoop() {
+        Throwable ended = null;
         try {
             while (true) {
                 // Nobody interrupts this thread on purpose, and a set flag would make every parkNanos
                 // return at once: an operation that re-asserts an interrupt must not spin the loop.
                 Thread.interrupted();
-                Entry<?> stop = stopQueue.poll();
-                if (stop != null) {
-                    dispatchStop(stop);
-                    continue;
-                }
-                Entry<?> next;
-                long parkNanos;
-                synchronized (lock) {
-                    if (closed) {
-                        break;
+                Entry<?> next = null;
+                long parkNanos = 0;
+                try {
+                    // One locked step, the one a stop is bumped and queued in: work stamped with a
+                    // stop's epoch cannot be taken here ahead of that stop, and closed seen with the
+                    // stop queue empty means no stop can be queued any more, so the loop ends with
+                    // every queued stop sent. Polling the stop queue in a step of its own reopens both.
+                    synchronized (lock) {
+                        next = stopQueue.poll();
+                        if (next != null) {
+                            failStaleLocked();
+                            cutActiveGroupLocked();
+                        } else if (closed) {
+                            break;
+                        } else {
+                            afterStopPollLocked.run();
+                            next = nextLocked();
+                            parkNanos = next == null ? idleParkNanosLocked() : 0;
+                        }
                     }
-                    next = nextLocked();
-                    parkNanos = next == null ? idleParkNanosLocked() : 0;
-                }
-                if (next != null) {
-                    dispatch(next);
-                } else {
-                    LockSupport.parkNanos(this, parkNanos);
+                    if (next != null) {
+                        beforeDispatch.run();
+                        dispatch(next);
+                    } else {
+                        LockSupport.parkNanos(this, parkNanos);
+                    }
+                } catch (Throwable t) {
+                    ended = t;
+                    // The entry in hand is in no queue terminate() drains: it must not be left pending.
+                    if (next != null) {
+                        fail(next, stoppedDispatching(next, t));
+                    }
+                    throw t;
                 }
             }
-            // Closed: close() failed the other queued work, but every queued stop still goes out
-            // before the port closes. A stop that slips in after the last drain fails instead.
-            drainStops();
-            terminated = true;
-            drainStops();
         } finally {
-            terminate();
-        }
-    }
-
-    private void drainStops() {
-        for (Entry<?> stop; (stop = stopQueue.poll()) != null; ) {
-            dispatchStop(stop);
+            terminate(ended);
         }
     }
 
@@ -439,18 +492,10 @@ public final class TransactionScheduler {
         return Math.clamp(left + 1, 1, MAX_PARK_NANOS);
     }
 
-    private void dispatchStop(Entry<?> stop) {
-        synchronized (lock) {
-            failStaleLocked();
-            cutActiveGroupLocked();
-        }
-        dispatch(stop);
-    }
-
     /**
-     * A stop going out ends the open group, whatever epoch it was fenced on: its epoch may have been
-     * read after the stop was submitted but before the stop was queued, so the epoch alone cannot
-     * tell that the stop overtook it.
+     * A stop going out ends the open group and frees the I/O thread for the lanes. admit() checks the
+     * epoch under the lock, so a group active here was admitted before this stop's bump and is fenced
+     * on the epoch the stop moved. The cut flag fails its later calls with a message that says so.
      */
     private void cutActiveGroupLocked() {
         LinkedGroup group = activeGroup;
@@ -504,6 +549,7 @@ public final class TransactionScheduler {
                 return;
             }
             if (entry.admits != null) {
+                beforeAdmit.run();
                 admit(entry);
                 return;
             }
@@ -528,6 +574,14 @@ public final class TransactionScheduler {
         LinkedGroup group = admission.admits;
         synchronized (lock) {
             if (group.closed) {
+                return;
+            }
+            // Re-checked under the lock a stop is queued in: one queued since dispatch's check would
+            // otherwise find the group active and leave its opener holding a group already stale.
+            long now = stopEpoch.get();
+            if (group.expectedEpoch != now) {
+                admission.raw.completeExceptionally(new StaleStopEpochException(
+                        "linked group refused before it ran: a stop intervened", group.expectedEpoch, now));
                 return;
             }
             // Active before the owner can see the admission, so its first call finds the group.
@@ -579,7 +633,11 @@ public final class TransactionScheduler {
      * @throws IllegalStateException      on the I/O thread, which would wait for itself
      * @throws RuntimeException           what the last act threw, to the first call that sees the
      *                                    I/O thread ended (a checked one as
-     *                                    {@link DriveCommunicationException})
+     *                                    {@link DriveCommunicationException}). Only the last act's
+     *                                    failure reaches a closer: a throwable that ended the I/O
+     *                                    thread earlier is the cause of the requests it failed and
+     *                                    goes to that thread's uncaught handler, and close() then
+     *                                    returns normally, the port being closed
      */
     public void close() {
         if (isIoThread()) {
@@ -635,20 +693,33 @@ public final class TransactionScheduler {
     }
 
     /**
-     * Fails whatever is left - only an Error escaping the loop leaves work here - then runs the last
-     * act, so the port closes on every way out of the loop.
+     * Fails whatever is left - only a throwable escaping the loop leaves work here, a queued stop
+     * included, which can no longer go out - then runs the last act, so the port closes on every
+     * way out of the loop.
+     *
+     * @param ended the throwable that ended the loop, null when close() ended it
      */
-    private void terminate() {
-        terminated = true;
+    private void terminate(Throwable ended) {
         try {
+            List<Entry<?>> left = new ArrayList<>();
             synchronized (lock) {
                 closed = true;
+                left.addAll(stopQueue);
+                stopQueue.clear();
                 for (ArrayDeque<Entry<?>> lane : lanes.values()) {
-                    failAll(lane, new IllegalStateException(name + " stopped dispatching"));
+                    left.addAll(lane);
+                    lane.clear();
+                }
+                LinkedGroup group = activeGroup;
+                if (group != null) {
+                    left.addAll(group.queue);
+                    group.queue.clear();
+                    group.closed = true;
+                    activeGroup = null;
                 }
             }
-            for (Entry<?> e; (e = stopQueue.poll()) != null; ) {
-                fail(e, closedBeforeSent(e));
+            for (Entry<?> e : left) {
+                fail(e, stoppedDispatching(e, ended));
             }
         } finally {
             try {
@@ -706,6 +777,12 @@ public final class TransactionScheduler {
                 + " was closed before the request was sent");
     }
 
+    private IllegalStateException stoppedDispatching(Entry<?> e, Throwable ended) {
+        return new IllegalStateException(e.operation + ": drive handle " + name
+                + " stopped dispatching before the request was sent: an Error or a scheduler failure"
+                + " ended its I/O thread", ended);
+    }
+
     private static IllegalStateException closedGroup(LinkedGroup group) {
         return new IllegalStateException("linked group fenced on stop epoch " + group.expectedEpoch
                 + " has ended");
@@ -718,7 +795,7 @@ public final class TransactionScheduler {
         }
     }
 
-    /** A stop is never refused: it goes to the lock-free STOP queue and cannot wait on the group. */
+    /** A stop is never refused: the STOP queue is served ahead of the group, so it cannot wait on it. */
     private void requireOutsideOwnGroup(DriveLane lane, String operation) {
         if (lane != DriveLane.STOP) {
             requireNotGroupOwner(operation);

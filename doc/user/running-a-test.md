@@ -52,8 +52,10 @@ The authoritative rule set is [`dev/backend/test-types.md`](../dev/backend/test-
    the force chart, and the run log.
 
 Only one run at a time: starting another while a run is still open asks you to stop the old one
-first. On a real bench that has just booted, a Start is refused as "bench still initialising" until
-the drive has been de-energized.
+first. Just after the deck has started, a Start is refused as "bench still initialising" until the
+drive has been de-energized and runs left open by a crash are closed. If the database cannot be
+reached at that point, this can last up to about six minutes while the deck keeps retrying; if the
+connection hangs instead, it lasts until the deck is restarted.
 
 - **Stop** stops the motor and ends the run. Once the machine has taken the command, a notice
   says *stop sent to the machine*. If the stop does not reach the machine, a red notice says so and stays on screen —

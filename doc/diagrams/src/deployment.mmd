@@ -31,7 +31,7 @@ flowchart TB
         ENV["docker/.env (per host,<br/>from .env.example)<br/>KEY_STORE_PASSWORD<br/>COMPOSE_PROFILES"]
     end
 
-    RB -- "JDBC :5432 — the cloud database,<br/>URL owner-owed (OQ-61)" --> DB
+    RB -- "JDBC :5432 — the cloud database,<br/>URL from the bench env (OQ-61)" --> DB
 
     BT --> SD
     BT --> SC

@@ -1,5 +1,6 @@
 package ch.rupfizupfi.deck.testrunner;
 
+import ch.rupfizupfi.deck.data.RunStatus;
 import ch.rupfizupfi.deck.data.Setting;
 import ch.rupfizupfi.deck.data.TestResult;
 import ch.rupfizupfi.deck.device.api.DriveLane;
@@ -11,6 +12,7 @@ import ch.rupfizupfi.deck.testrunner.run.RunEvent;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessResourceFailureException;
 
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -21,9 +23,11 @@ import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -200,6 +204,45 @@ class RunScenarioTest extends SimulatedRunHarness {
         verify(suckService, never()).enable();
         assertCommon(run, true);
         assertGolden("operator-abort-running", record(run));
+    }
+
+    /**
+     * OQ-61: the database hangs for the whole run. The run, its stop and its drive writes are those
+     * of {@link #operatorStopWhileRunningFinishesTheRun} - the same golden - and all of it finishes
+     * while the first status write is still stuck; the status lands once the link is back.
+     */
+    @Test
+    void aDatabaseOutageNeitherChangesTheOutcomeNorDelaysTheStop() {
+        CountDownLatch linkBack = new CountDownLatch(1);
+        AtomicLong attempts = new AtomicLong();
+        doAnswer(invocation -> {
+            attempts.incrementAndGet();
+            awaitQuietly(linkBack);
+            throw new DataAccessResourceFailureException("link down");
+        }).when(testResults).findById(any());
+
+        Run run;
+        try {
+            run = start(DESTRUCTIVE_SLOW);
+            run.awaitState(TestState.RUNNING);
+            run.runner.stopThread();
+            run.awaitEnd();
+
+            assertThat(attempts.get()).as("the run ended with its first status write still hanging").isEqualTo(1);
+            assertThat(run.state()).isEqualTo(TestState.FINISHED);
+            verify(suckService, never()).enable();
+            assertCommon(run, true);
+            assertGolden("operator-stop-running", record(run));
+            assertThat(stored(run).runStatus).isNull();
+        } finally {
+            // Not doCallRealMethod: the spy wraps a repository proxy, which has no real method to call.
+            reset(testResults);
+            linkBack.countDown();
+        }
+
+        awaitCondition(() -> stored(run).runStatus == RunStatus.COMPLETED, STATE_TIMEOUT_MS,
+                "the run status to land once the link is back");
+        assertThat(stored(run).interruptionLog).contains("\"to\":\"FINISHED\"");
     }
 
     /** I1, I12: a Stop latched during STARTING refuses the energize that setup reaches afterwards. */
@@ -657,7 +700,7 @@ class RunScenarioTest extends SimulatedRunHarness {
         TestRunnerThread runner = testRunnerFactory.createTestRunnerThread();
         runner.bootDeEnergizeWaitMs = 100;
         TestResult result = persist(DESTRUCTIVE_SLOW);
-        CountDownLatch token = BootDeEnergizeGate.begin();
+        CountDownLatch token = BootDeEnergizeGate.begin(BootDeEnergizer.PURPOSE);
         try {
             assertThatThrownBy(() -> runner.startThread(result))
                     .isInstanceOf(IllegalStateException.class)
@@ -775,6 +818,10 @@ class RunScenarioTest extends SimulatedRunHarness {
         } catch (java.io.IOException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private TestResult stored(Run run) {
+        return transactionTemplate.execute(status -> entityManager.find(TestResult.class, run.result.getId()));
     }
 
     private static void awaitQuietly(CountDownLatch latch) {

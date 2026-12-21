@@ -83,9 +83,9 @@ re-arms the watchdog and re-energizes the drive after a sensor loss, and
 The service is a singleton holding one thread, so **only one test runs at a
 time** on this server — one motor, one specimen.
 
-On a real bench a Start waits up to 5 s for `StartupRecoveryRunner`'s boot
-de-energize and is then refused as "bench still initialising", so the
-de-energize can never land mid-setup. On context close `ShutdownSafeStop`
+A Start waits up to 5 s for `BootDeEnergizer`'s de-energize (real bench) and
+`StartupRecoveryRunner`'s orphan sweep, then is refused as "bench still
+initialising": neither can land on a run mid-setup. On context close `ShutdownSafeStop`
 stops the motor before any other lifecycle bean; both are in
 [loadcell-recovery-design.md](safety-and-recovery.md#state-machine-and-persistence).
 

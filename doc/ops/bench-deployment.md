@@ -27,6 +27,7 @@ simulator when `bench` is active, so a bench must be started as `bench` — whic
 - [What the launcher does](#what-the-launcher-does)
 - [Environment](#environment)
 - [Drivers](#drivers)
+- [Boot with the database unreachable](#boot-with-the-database-unreachable)
 - [Why simulation cannot happen here by accident](#why-simulation-cannot-happen-here-by-accident)
 
 ## What the launcher does
@@ -60,7 +61,7 @@ set in the shell, then `.secrets/bench.env` (`-EnvFile` to use another file).
 
 | Variable / parameter | Default | Notes |
 |---|---|---|
-| `DB_URL` | none — **required** | The cloud Postgres. No local fallback on the bench: a deck that quietly wrote results to the wrong database is worse than one that refuses to start (OQ-61). |
+| `DB_URL` | none — **required** | The cloud Postgres. No local fallback on the bench: a deck that quietly wrote results to the wrong database is worse than one that refuses to start. The host is set here only, never in code or docs. A link lost mid-run lets the run finish and its status lands when the link is back; a graceful stop gives a pending write one more attempt within 2 s. Add pgjdbc's `socketTimeout=<seconds>` and `tcpKeepAlive=true` so a write hung on a dead link fails and is retried instead of blocking every later one: append `?socketTimeout=<seconds>&tcpKeepAlive=true` to a URL with no parameters yet, or `&socketTimeout=<seconds>&tcpKeepAlive=true` when it already has some. The timeout must be longer than the longest boot-time query, because Flyway's migrations and the schema validation run on the same `DB_URL`; one that is too short stops the deck booting (OQ-61, [known limits](docker-and-profiles.md#known-limits)). |
 | `DB_PASSWORD` | none — **required** unless `DB_PASSWORD_FILE` | Normally in `bench.env`. |
 | `DB_PASSWORD_FILE` | none | File containing the password, matching the container's secret convention; beats `DB_PASSWORD` when set. |
 | `KEY_STORE_PATH` | `%USERPROFILE%\keystore\rupfizupfi.p12` | Self-signed if absent — the intended operating mode on a trusted local network. A run from the IDE has no such default (it would get the container path): set it in `bench.env`. |
@@ -83,6 +84,24 @@ Swapping a driver is a file copy and a restart. The boot jar contains none, and
 each plugin verifies at startup that it was built against a compatible contract
 version; see
 [`dev/backend/driver-jars.md`](../dev/backend/driver-jars.md#the-jar-on-the-machine-is-checked-at-startup).
+
+## Boot with the database unreachable
+
+With `DB_URL` unreachable the deck refuses to start (no local fallback, OQ-61): Flyway and the schema
+validation fail before the application is ready. The drive is still de-energized on the way: the boot
+de-energize starts before the first database connection and a failed boot waits up to 15 s for it
+(BL-249). If it has not finished by then the log says `USE THE PHYSICAL E-STOP` - the drive does not
+stop by itself when the deck is gone (OQ-85). A link that answers slowly or not at all stalls the
+boot at Flyway instead - until Hikari's 30 s connection timeout fails it, or for good if a query hangs
+on an open connection, since no socket timeout is set - but the de-energize has already started and
+does not wait on it. Not yet tried on the bench: start with an unreachable `DB_URL` while the drive
+is enabled under LOCAL, and expect the stop in the log before the boot fails.
+
+A link that drops after the schema validation holds back the sweep of interrupted runs, and Starts
+are refused as "bench still initialising" meanwhile. A failing query is retried with 170 s of pauses,
+each attempt waiting up to the 30 s connection timeout, so up to about 6 min; a hung query is never
+retried and keeps Starts refused until the deck is restarted
+([`safety-and-recovery.md`](../dev/backend/safety-and-recovery.md#state-machine-and-persistence)).
 
 ## Why simulation cannot happen here by accident
 

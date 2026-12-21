@@ -94,38 +94,38 @@ wedged, or the old handle's transfer still held the port), `NONE` that the dispa
    with `DriveLinkDownException` (USB link gone, 1.8.0) goes straight to tier 2, as does a link lost
    mid-verify; any other comms failure is a lossy link: verification runs, tier 2 may follow.
 2. Fresh re-enumeration, all under the device's lifecycle lock and instance monitor
-   (`FrequencyInverterDevice#runExclusive`), so no `connect()`, `disconnect()` or `reset()` lands
-   inside: close the old handle, open, stop, verify, close, then `invalidateConnection` marks the
-   handle lost (holders keep their references, OQ-68) and the next `connect()` re-opens. An open that finds
-   no drive (`DriveLinkDownException`) is retried every 500 ms for 3 s (`FRESH_OPEN_RETRY_*`): a drive
-   off the bus re-enumerates only once its old handle is closed. The old
-   close waits at most 1500 ms ([device-api 1.6.0](device-api.md#the-call-gate-150)); with its
-   transfer still in flight, `closeDriveHandle()` answers `PENDING`, **no fresh handle opens**, tier 2
-   reports "not attempted", and the queued stops go out when the transfer ends. The port closes no
-   later than the next `connect()`'s retry of that close: at the transfer's end where the I/O thread
-   runs the port close (`GatedDrive`, the simulator), only in that retry for usbmodbus `Cfw11Drive`.
-   The retry fails the connect with `DriveUnavailableException` while the port is held;
-   `disconnect()` retries alike, and a fresh tier-2 handle's pending close is parked
-   (`parkPendingClose`). `openConnection` closes any open handle first: no second session is ever
-   stacked in software (OQ-50). Pending path: once tier 2 holds the lock, tier 3 within 1500 ms
-   plus slack, however long the wedge (BL-148). **Getting the lock is bounded** (BL-212) at
-   `RUN_EXCLUSIVE_WAIT_MS`, the 1500 ms close bound plus 1000 ms, interrupts included: a
-   `disconnect()` already inside holds it up to ~5 s (the 2000 ms poll-thread join, then a pending
-   close retried and the handle closed, 1500 ms each), a `connect()` or `reset()` for as long as
-   `DriveProvider#open()` takes, which the contract does not bound, and `unregisterObserver()` for
-   its poll-thread join. Past the bound tier 2 is "not attempted": nothing is closed, opened or
-   marked lost, and tier 3 names the holder (operation, thread, held-for), so a stop whose tier 1
-   failed at once reports within 3000 ms. That result alone is **not replayed**: the next `safeStop`
-   of the run runs the ladder again, since the holder may be a `connect()` that leaves a working
-   handle for tier 1. Accepted cost: behind a `disconnect()` paying its whole ~5 s, tier 3 comes
-   before a fresh stop could have run, with no drive-side backstop over USB (item 3). A second stop
-   caller behind another caller's tier 2 gets the same bounded tier 3, a false alarm. The first
-   caller's result usually overwrites it; nothing orders the two writes when the first finishes
-   right at the bound, and a false tier 3 written last is retryable, so the next `safeStop` runs
-   the ladder again instead of replaying it. `MotorSafetyControllerTest` holds the uncontended and the contended
-   bounds (`aTierTwoBehindAConnectWedgedInOpen…`, `…BehindADisconnectWedgedInClose…`,
-   `aSecondStopCallerBehindAnotherTierTwo…`), `FrequencyInverterDeviceTest` and `DeviceTest` the
-   lock; `RunScenarioTest` runs it end to end.
+   (`FrequencyInverterDevice#runExclusive`), so no `connect()`, `disconnect()` or `reset()` lands inside:
+   close the old handle, open, stop, verify, close, then `invalidateConnection` marks the handle lost (holders
+   keep their references, OQ-68) and the next `connect()` re-opens. An open that finds no drive
+   (`DriveLinkDownException`) is retried every 500 ms for 3 s (`FRESH_OPEN_RETRY_*`): a drive off the bus
+   re-enumerates only once its old handle is closed. The old close waits at most 1500 ms
+   ([device-api 1.6.0](device-api.md#the-call-gate-150), also where each provider closes the port); with its
+   transfer still in flight, `closeDriveHandle()` answers `PENDING`, **no fresh handle opens**, tier 2 reports "not
+   attempted", and the queued stops go out when the transfer ends. The next `connect()` retries that close and
+   fails with `DriveUnavailableException` while the port is held; `disconnect()` retries alike, and a fresh
+   tier-2 handle's pending close is parked (`parkPendingClose`). `openConnection` closes any open handle
+   first: no second session is ever stacked in software (OQ-50). Pending path: once tier 2 holds the lock,
+   tier 3 within 1500 ms plus slack, however long the wedge (BL-148). **Getting the lock is bounded** (BL-212)
+   at `RUN_EXCLUSIVE_WAIT_MS`, the 1500 ms close bound plus 1000 ms, interrupts included: a `disconnect()`
+   already inside holds it up to ~5 s (the 2000 ms poll-thread join, then a pending close retried and the
+   handle closed, 1500 ms each), a `connect()` or `reset()` for as long as `DriveProvider#open()` takes, which
+   the contract does not bound, and `unregisterObserver()` for its poll-thread join. Past the bound tier 2 is
+   "not attempted": nothing is closed, opened or marked lost, and tier 3 names the holder (operation, thread,
+   held-for), so a stop whose tier 1 failed at once reports within 3000 ms. **Tier 2's own open is not bounded
+   either** (the window caps only retries) and is never abandoned, as one given up mid-enumeration could leave
+   a second session. So tier 2 runs on a worker thread and its caller's wait is bounded instead (BL-227):
+   8.5 s to the open's return, then 9 s for stop, verify and close. Past either the caller reports a provisional
+   tier 3 naming the step; the worker keeps the lock, the monitor and its stop count (no `connect()`, no latch
+   clear) until it records its own result, and gets the caller's interrupt only once its open returned.
+   Accepted cost: behind a `disconnect()` paying its whole ~5 s, tier 3 comes before a fresh stop could have
+   run, with no drive-side backstop over USB (item 3); a second stop caller behind another's tier 2 gets its
+   own bounded tier 3, a false alarm unless that tier 2 is stuck in its open. **Replayed or retried** (I2,
+   BL-228): a tier 3 whose ladder reached a verdict (verify deadline expired, fresh open failed or out of its
+   window, fresh handle threw, tier 1 wedged, dispatch failure) is replayed for the run. One whose tier 2 sent
+   nothing (lock timeout, pending close), is still running, or whose verify an interrupt cut short is
+   provisional: the next `safeStop` retries it, it never overwrites a result recorded meanwhile, and
+   `stopThread` re-runs one the runner ended on, as the Stop's interrupt lands in that teardown verify. Tests:
+   I2, I5 and I18 in the [invariant register](testrunner-architecture.md#safety-invariant-register).
 3. The drive's **link-loss stop is no backstop over USB**. Every energize group still arms it first
    (communication-error action `Drive.COMMUNICATION_ERROR_DISABLE_VIA_GENERAL_ENABLE`, then
    `Drive#enableLinkLossStop`, `deck.drive.link-loss-timeout`, bounds in `DriveLinkProperties`; a
@@ -198,26 +198,27 @@ can stand in for it.
 SENSOR_LOST` for a link that flaps while the gate is still running. Terminal states have no
 successors, so a repeated terminal transition is a no-op — the run's teardown runs twice by design.
 
-Every transition is logged, broadcast, and persisted by `TestResultStatusPersister` to
-`TestResult.runStatus` + `interruptionLog`. The log is a JSON **object**, not an array of
-transitions: an array has nowhere to carry the applied `RecoveryGates`. `runStatus` gains
-`COMPLETED_WITH_GAPS` so a resumed run can never be mistaken for a clean one. The document (`schema`
-2) carries the gates, every transition so far, `gapCount`, and `droppedSampleCount` — readings the
-driver discarded, the only trace an absorbed transient fault leaves. The count is per stream and
-`Device.reset()` opens a new stream at zero: a `SENSOR_LOST` entry carries the dying stream's drops,
-a `FINISHED` entry the last stream's. It never changes `runStatus`; a run-fraction cap is OQ-81. A
-key added to `RecoveryGates` bumps neither this schema nor the gaps sidecar's: it is additive, and
-an older document is told apart by its absence.
+Every transition is logged, broadcast, and persisted by `TestResultStatusPersister` to `TestResult.runStatus`
+and `interruptionLog`. The log is a JSON **object**, not an array of transitions: an array has nowhere to carry
+the applied `RecoveryGates`. `runStatus` gains `COMPLETED_WITH_GAPS` so a resumed run can never be mistaken
+for a clean one. The document (`schema` 2) carries the gates, every transition so far, `gapCount`, and
+`droppedSampleCount` — readings the driver discarded, the only trace an absorbed transient fault leaves. The
+count is per stream and `Device.reset()` opens a new stream at zero: a `SENSOR_LOST` entry carries the dying
+stream's drops, a `FINISHED` entry the last stream's. It never changes `runStatus`; a run-fraction cap is
+OQ-81. A key added to `RecoveryGates` bumps neither this schema nor the gaps sidecar's: it is additive, and
+an older document is told apart by its absence. A refused write is retried off the transition's thread,
+newest document only, until the link is back ([OQ-61](../../ops/docker-and-profiles.md#known-limits)).
 
-`StartupRecoveryRunner` (on `ApplicationReadyEvent`) marks orphaned non-terminal rows `ABORTED`, and
-on every real-mode boot, orphans or not, de-energizes the drive with one `Drive#stop()` on a
-**detached daemon thread** through `FrequencyInverterDevice`'s own refcounted handle - never a
-private handle (H-13). `BootDeEnergizeGate` refuses a Start until it is done, so no run is de-energized mid-setup.
-A drive reporting `REMOTE` through `Drive#readControlSource` (on this bench the push-button control
-board; owner, 2026-10-19, OQ-87) is left as is with a `SKIPPED` warning, since an operator may be
-running it; `LOCAL` (the deck's own USB control) and `UNKNOWN` (a pre-1.3.0 plugin, a failed read)
-de-energize. The read is one request ahead of the stop. Not `safeStop()`: `motorEnergized` is false on a fresh singleton. `ShutdownSafeStop`
-(`SmartLifecycle`, top phase) `safeStop`s an open drive on context close, 15 s bound.
+`BootDeEnergizer` de-energizes the drive on every real-mode boot with one `Drive#stop()` on a **detached daemon
+thread** through `FrequencyInverterDevice`'s refcounted handle, never a private one (H-13). It starts in its constructor
+and every `DataSource` depends on it, so a down or hung database cannot delay or prevent it; a failed boot holds its exit
+up to 15 s for it (BL-249). A drive reporting `REMOTE` (`Drive#readControlSource`; here the push-button board, owner
+2026-10-19, OQ-87) is left as is with a `SKIPPED` warning; `LOCAL` (USB) and `UNKNOWN` (pre-1.3.0 plugin, failed read)
+de-energize; not `safeStop()`, whose `motorEnergized` is false on a fresh singleton. No drive on USB comes before
+`MotorSafetyController` can latch the DOWN: `BootDeEnergizer` logs the E-STOP ERROR, the stop stays owed until the link is
+back. `StartupRecoveryRunner` sweeps orphaned non-terminal rows to `ABORTED` on its own thread from `ApplicationReadyEvent`,
+retrying a failing query (170 s of pauses plus up to Hikari's default 30 s connection timeout per attempt: up to ~6 min)
+before one ERROR (BL-253); a hung query (no socket timeout) holds it until a restart. `BootDeEnergizeGate` refuses a Start until both are done, so no run is de-energized mid-setup or swept as an orphan. `ShutdownSafeStop` (`SmartLifecycle`, top phase) `safeStop`s an open drive on context close, 15 s bound.
 
 **The force CSV stays byte-identical** — no comment rows, no sentinels; external tools read it. Its
 `TraceWriter` (own thread, bounded queue; full or failed → `PersistenceFailed` → `FAULT`) stays open
@@ -241,7 +242,7 @@ from "connection to machine lost" (amber). Safety never depends on the browser.
 Dead sensor at start (fresh-data gate, refcount fix); loss during ramp-up (general-enable-first);
 flapping link (backoff, gate hysteresis, `maxLossesPerRun`); loss while in SAFE_HOLD or during
 RESUMING (`RESUMING → SENSOR_LOST` edge); simultaneous inverter + cell loss (tier 2/3, then
-`isDriveAvailable()` refuses resume); app restart mid-incident (`StartupRecoveryRunner`); operator
+`isDriveAvailable()` refuses resume); app restart mid-incident (`BootDeEnergizer`, `StartupRecoveryRunner`); operator
 Stop during hold (`OperatorStop` is its own event, latched first); break at the same instant as
 disconnect (both de-energize; no `SuckJob`); garbage after reconnect (drift gate, no tare); stale
 crossings (state rule + `discardMotionEvents`); a loop a full queue behind (stop, `WatchdogFailed`).
