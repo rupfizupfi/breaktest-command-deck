@@ -9,6 +9,9 @@ import {useLiveStatus} from "Frontend/service/useLiveStatus";
 import StaleValue, {formatAge} from "Frontend/components/dashboard/StaleValue";
 import {latestForce, parseBatch} from "Frontend/service/loadCellBatch";
 import {infoClientId} from "Frontend/service/infoClientId";
+import {useAuth} from "cms/util/auth.js";
+import {useDriveLink} from "Frontend/service/useDriveLink";
+import DriveLinkIndicator from "Frontend/components/dashboard/DriveLinkIndicator";
 
 interface Info {
     id: number;
@@ -36,6 +39,9 @@ export default function InfoBoard(props: InfoBoardProps): React.JSX.Element {
     const [enabled, setEnabled] = useState<boolean>(false);
     const [suckEnabled, setSuck] = useState<boolean>(false);
     const {loadCell, frequencyInverter, connected} = useLiveStatus();
+    // Signed-in only: the seed is an authenticated call and the broker refuses anonymous subscriptions.
+    const {state: authState} = useAuth();
+    const driveLink = useDriveLink(Boolean(authState.user));
 
     useEffect(() => {
         if (!enabled) {
@@ -105,16 +111,24 @@ export default function InfoBoard(props: InfoBoardProps): React.JSX.Element {
 
     // Inverter info is only published while broadcasting is enabled.
     const inverterStale = enabled && info !== null && frequencyInverter.stale;
+    // A lost link freezes the poll, so its last values linger; never let them pass for live ones.
+    const linkLost = driveLink?.state === 'DOWN';
+    const inverterValuesStale = inverterStale || linkLost;
 
     const infoDom = info ? (
         <>
             <h3 className="lumo-typography">Status: {info.id}</h3>
-            {inverterStale && (
+            {linkLost && (
+                <p className="feed-warning feed-warning--disconnected">
+                    last values from before the drive's USB link was lost &mdash; not live
+                </p>
+            )}
+            {inverterStale && !linkLost && (
                 <p className="feed-warning">
                     no update for {formatAge(frequencyInverter.staleForSeconds)} &mdash; the values below are not live
                 </p>
             )}
-            <ul className={inverterStale ? "info-list feed-values--stale" : "info-list"}>
+            <ul className={inverterValuesStale ? "info-list feed-values--stale" : "info-list"}>
                 <li className="info-item"><span>Speed:</span> <span>{info.speed * .375} mm/min</span></li>
                 <li className="info-item"><span>Ramp:</span> <span>{info.useSecondRamp ? 'second' : 'first'}</span></li>
                 <li className="info-item"><span>Direction:</span> <span>{info.directionIsForward ? 'push' : 'pull'}</span></li>
@@ -143,6 +157,7 @@ export default function InfoBoard(props: InfoBoardProps): React.JSX.Element {
                     </span>
                 </li>
             </ul>
+            {authState.user && <DriveLinkIndicator frame={driveLink}/>}
             {infoDom}
             <Checkbox label="Show status" theme="primary" checked={enabled} onChange={function (e) {
                 setEnabled(e.target.checked);

@@ -11,7 +11,7 @@ plugins {
 
 group = 'ch.rupfizupfi.deck'
 // Semver against the driver repos as providers — the bump rules live in the api package-info.
-version = '1.7.0'
+version = '1.8.0'
 
 java {
     toolchain {

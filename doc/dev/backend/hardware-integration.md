@@ -162,21 +162,20 @@ starts broadcasting and the last release stops it, so one tab leaving never blin
   Never committed or published (licence), copied into `drivers/` on the bench,
   rebuildable from its sibling repo — see [`driver-jars.md`](driver-jars.md).
 * Wrapper: `FrequencyInverterDevice`
-  (`command-deck/.../device/frequencyinverter/FrequencyInverterDevice.java:45`). Polls
+  (`command-deck/.../device/frequencyinverter/FrequencyInverterDevice.java:55`). Polls
   motor data + control parameters every 400 ms while at least one observer is registered.
   **No lock** around a drive call (BL-121): the gated driver queues the poll's reads in its STATUS
   lane, so a reversal or a safe stop goes out next after the one transaction in flight. The `Device`
   lifecycle lock and monitor guard only the handle's lifecycle: `openConnection` closes a still-open handle first, and
   tier 2's session and `invalidateConnection` run inside them — one USB session per drive (OQ-50); tier 2's wait for the lock is bounded (BL-212). An
   ungated plugin is refused at every non-stop write; its stops and reads run unserialized beside the poll ([`safety-and-recovery.md`](safety-and-recovery.md)).
-  `readData` catches any `Exception` from the drive, so a failing tick idles the poll — logged once per outage — instead of killing the thread. `closeConnection` drops the handle reference before closing and absorbs a throwing `close()`, so a wedged drive ends disconnected rather than still reachable through `withDrive`, and `disconnect()` stays quiet.
+  `readData` catches any `Exception` from the drive, so a failing tick idles the poll — logged once per outage — instead of killing the thread. It watches the open handle's link (device-api 1.8.0) and fans each change out to `addLinkStateListener`: a DOWN ends a run and owes the drive a verified stop ([`testrunner-architecture.md`](testrunner-architecture.md#a-lost-drive-link)). `closeConnection` drops the handle reference before closing and absorbs a throwing `close()`, so a wedged drive ends disconnected rather than still reachable through `withDrive`, and `disconnect()` stays quiet.
   `idProvider` assigns a monotonic id to each `Info` snapshot so consumers can detect dropped frames.
 * `Info` DTO — `command-deck/.../device/frequencyinverter/Info.java`: `id, speed` (rpm), `start, generalEnable,
   useSecondRamp, directionIsForward, motorCurrent` (A), `motorVoltage` (V), `motorTorquePercent` (signed % of rated
   torque, CFW11 P0009; not Nm). `FrequencyInverterDevice#toInfo` is the one place the drive's tenths are scaled.
-* Broadcaster: `DeviceInfoBroadcaster`
-  (`command-deck/.../device/frequencyinverter/DeviceInfoBroadcaster.java:5`)
-  → `/topic/frequency-inverter-info`.
+* Broadcasters: `DeviceInfoBroadcaster` (`command-deck/.../device/frequencyinverter/DeviceInfoBroadcaster.java:5`) → `/topic/frequency-inverter-info`, one frame per successful poll only;
+  `DriveLinkBroadcaster` → `/topic/frequency-inverter-link`, one `DriveLinkStatus` per link change from whichever handle is open (a run's too, no dashboard poll needed), seeded for a late browser by `DeviceInfoService.driveLink()`.
 
 The CFW11 is also used as an *actuator*: the run loop drives it for every test
 program (the energize `DriveSetup`, a cyclic program's `RunControl#turn`) through
@@ -214,6 +213,7 @@ writing nothing (OQ-44). Full check list: [`test-execution-engine.md`](test-exec
 |---|---|---|
 | `/topic/load-cell` | `ForceBroadcaster` | `List<Measurement>` (timestamp + force) |
 | `/topic/frequency-inverter-info` | `DeviceInfoBroadcaster` | `Info` snapshot |
+| `/topic/frequency-inverter-link` | `DriveLinkBroadcaster` | `DriveLinkStatus` — `state` `UP`/`DOWN`/`UNKNOWN` (no handle reported yet), `sinceMillis` (server epoch ms of the change) |
 | `/topic/logs` | `TestLogger.log`; `SuckJob`'s relay-off alarm | `String` lines (`TestLogger`'s also written to disk) |
 | `/topic/status` | `TestRunnerService` (indirectly via TestLogger / future) | run state — endpoint declared in `WebSocketConfig` |
 
@@ -234,7 +234,7 @@ STOMP endpoint; `BrokerInboundGuard` refuses every client SEND, so only the serv
 | Singleton coordinator | `command-deck/src/main/java/ch/rupfizupfi/deck/device/DeviceService.java:13` |
 | Load cell driver wrapper | `command-deck/src/main/java/ch/rupfizupfi/deck/device/loadcell/LoadCellDevice.java:14` |
 | Load cell broadcaster | `command-deck/src/main/java/ch/rupfizupfi/deck/device/loadcell/ForceBroadcaster.java:9` |
-| Frequency inverter wrapper | `command-deck/src/main/java/ch/rupfizupfi/deck/device/frequencyinverter/FrequencyInverterDevice.java:45` |
+| Frequency inverter wrapper | `command-deck/src/main/java/ch/rupfizupfi/deck/device/frequencyinverter/FrequencyInverterDevice.java:55` |
 | Freq inverter broadcaster | `command-deck/src/main/java/ch/rupfizupfi/deck/device/frequencyinverter/DeviceInfoBroadcaster.java:5` |
 | Relay switch | `command-deck/src/main/java/ch/rupfizupfi/deck/device/relayswitch/FourWayRelaySwitch.java:5` |
 | Test runner load-cell consumer | `command-deck/src/main/java/ch/rupfizupfi/deck/testrunner/measure/MeasurementLoop.java` |

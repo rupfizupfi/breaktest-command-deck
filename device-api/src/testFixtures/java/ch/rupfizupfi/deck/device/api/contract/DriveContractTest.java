@@ -6,6 +6,9 @@ import ch.rupfizupfi.deck.device.api.DriveCommunicationException;
 import ch.rupfizupfi.deck.device.api.DriveDeadlineException;
 import ch.rupfizupfi.deck.device.api.DriveGating;
 import ch.rupfizupfi.deck.device.api.DriveLane;
+import ch.rupfizupfi.deck.device.api.DriveLinkDownException;
+import ch.rupfizupfi.deck.device.api.DriveLinkState;
+import ch.rupfizupfi.deck.device.api.DriveLinkSubscription;
 import ch.rupfizupfi.deck.device.api.StaleStopEpochException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -20,6 +23,7 @@ import java.util.Map;
 import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -56,6 +60,11 @@ import static org.assertj.core.api.Assumptions.assumeThat;
  * thread wake-ups several times over and the discrimination still holds. Only those cases carry a
  * timeout, on a thread of their own; every other case runs on the thread that opened the handle,
  * as a real driver's bench case may need.
+ * <p>
+ * Since 1.8.0 the link state: a fresh handle is UP, and for a provider whose fixture can take the
+ * drive off its transport ({@link Fixture#removeFromBus}), a gone drive is reported DOWN once and
+ * fails every call at once with {@link DriveLinkDownException}, and a returned one is reported UP
+ * with no failed write replayed. Those two cases skip for a fixture without that seam.
  */
 public abstract class DriveContractTest {
 
@@ -120,6 +129,24 @@ public abstract class DriveContractTest {
         default long lastRequestNanos() {
             throw new UnsupportedOperationException("a gated provider's fixture must report when the plant"
                     + " last answered a request (DriveContractTest.Fixture#lastRequestNanos)");
+        }
+
+        /**
+         * From now on the drive is gone from its transport, as a USB device that left the bus: the
+         * provider can learn it (for the CFW11, a removal notice or a transfer refused as "device not
+         * present"), unlike {@link #injectCommsFault()}'s silent link. Required of a fixture whose
+         * provider reports {@link Drive#linkState()}; the link-state cases skip without it. A
+         * default so the 1.8.0 fixture stays additive.
+         */
+        default void removeFromBus() {
+            throw new UnsupportedOperationException("this fixture cannot take the drive off its transport"
+                    + " (DriveContractTest.Fixture#removeFromBus)");
+        }
+
+        /** Undoes {@link #removeFromBus()}: the drive is back and a fresh connection would find it. */
+        default void returnToBus() {
+            throw new UnsupportedOperationException("this fixture cannot put the drive back on its transport"
+                    + " (DriveContractTest.Fixture#returnToBus)");
         }
 
         /**
@@ -374,6 +401,71 @@ public abstract class DriveContractTest {
         assertCommsFailure("the one-write stop", d -> d.setControlParameters(false, false, null, null, null));
         assertCommsFailure("a general-enable stop", d -> d.setGeneralEnable(false));
         assertCommsFailure("stop()", Drive::stop);
+    }
+
+    // ---- link state (1.8.0) -------------------------------------------------------
+
+    @Test
+    void aFreshHandleReportsItsLinkUp() {
+        assertThat(drive.linkState()).isEqualTo(DriveLinkState.UP);
+    }
+
+    @Test
+    void aLinkStateSubscriptionClosesIdempotentlyAndRefusesNoListener() {
+        DriveLinkSubscription subscription = drive.addLinkStateListener(state -> {
+        });
+
+        assertThatCode(() -> {
+            subscription.close();
+            subscription.close();
+        }).doesNotThrowAnyException();
+        assertThatThrownBy(() -> drive.addLinkStateListener(null)).isInstanceOf(NullPointerException.class);
+    }
+
+    /**
+     * A drive gone from its transport is reported DOWN once, and from then every call fails at once
+     * with {@link DriveLinkDownException} - a stop too, though a provider may hold it for the next
+     * connection - instead of waiting out a timeout per call.
+     */
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aDriveGoneFromItsTransportIsReportedDownAndFailsCallsAtOnce() throws InterruptedException {
+        List<DriveLinkState> seen = new CopyOnWriteArrayList<>();
+        drive.addLinkStateListener(seen::add);
+        assumeRemovable();
+
+        awaitLinkState(DriveLinkState.DOWN);
+
+        assertThat(seen).as("notifications").containsExactly(DriveLinkState.DOWN);
+        assertLinkDownFast("a read", Drive::getMotorSpeedValueAsRpm);
+        assertLinkDownFast("a setpoint write", d -> d.setSpeedReferenceValueAsRpm(100));
+        assertLinkDownFast("an energize", d -> d.setControlParameters(true, true, null, null, null));
+        assertLinkDownFast("stop()", Drive::stop);
+        assertThat(seen).as("notifications after the calls").containsExactly(DriveLinkState.DOWN);
+    }
+
+    /** Back on the transport, the provider reconnects by itself and replays no write that failed. */
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aDriveBackOnItsTransportIsReportedUpAndNoFailedWriteIsReplayed() throws InterruptedException {
+        drive.setSpeedReferenceValueAsRpm(200);
+        List<DriveLinkState> seen = new CopyOnWriteArrayList<>();
+        drive.addLinkStateListener(seen::add);
+        assumeRemovable();
+        awaitLinkState(DriveLinkState.DOWN);
+        assertThatThrownBy(() -> drive.setSpeedReferenceValueAsRpm(400)).isInstanceOf(DriveLinkDownException.class);
+        assertThatThrownBy(() -> drive.setControlParameters(true, true, null, null, null))
+                .isInstanceOf(DriveLinkDownException.class);
+
+        fixture.returnToBus();
+        awaitLinkState(DriveLinkState.UP);
+
+        assertThat(seen).as("notifications").containsExactly(DriveLinkState.DOWN, DriveLinkState.UP);
+        Map<String, Boolean> control = drive.getControlParameters();
+        assertThat(control.get("start")).as("start after the reconnect").isFalse();
+        assertThat(control.get("generalEnable")).as("generalEnable after the reconnect").isFalse();
+        commandedRpmIfReported().ifPresent(rpm ->
+                assertThat(rpm).as("speed reference after the reconnect").isIn(0, 200));
     }
 
     // ---- stop (1.5.0) ------------------------------------------------------------
@@ -727,6 +819,29 @@ public abstract class DriveContractTest {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);
         }
+    }
+
+    private void assumeRemovable() {
+        try {
+            fixture.removeFromBus();
+        } catch (UnsupportedOperationException e) {
+            assumeThat(false).as("a fixture that can take the drive off its transport").isTrue();
+        }
+    }
+
+    private void awaitLinkState(DriveLinkState state) throws InterruptedException {
+        long until = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (drive.linkState() != state) {
+            assertThat(System.nanoTime() - until).as("link %s within 5 s", state).isNegative();
+            Thread.sleep(10);
+        }
+    }
+
+    /** Fails with {@link DriveLinkDownException} within the slack, not after a reply timeout per call. */
+    private void assertLinkDownFast(String what, Consumer<Drive> call) {
+        long began = System.nanoTime();
+        assertThatThrownBy(() -> call.accept(drive)).as(what).isInstanceOf(DriveLinkDownException.class);
+        assertThat(Duration.ofNanos(System.nanoTime() - began)).as("%s failing", what).isLessThanOrEqualTo(SLACK);
     }
 
     private void assertCommsFailure(String what, Consumer<Drive> call) {

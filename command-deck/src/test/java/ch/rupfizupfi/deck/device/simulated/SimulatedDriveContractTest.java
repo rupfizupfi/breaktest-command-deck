@@ -62,6 +62,16 @@ class SimulatedDriveContractTest extends DriveContractTest {
             public long lastRequestNanos() {
                 return bench.lastRequestNanos();
             }
+
+            @Override
+            public void removeFromBus() {
+                faults.arm(SimulatedFault.DRIVE_REMOVED);
+            }
+
+            @Override
+            public void returnToBus() {
+                faults.clear(SimulatedFault.DRIVE_REMOVED);
+            }
         };
     }
 }

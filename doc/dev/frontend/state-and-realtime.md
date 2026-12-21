@@ -104,12 +104,13 @@ The browser only listens. `BrokerInboundGuard` admits a SUBSCRIBE under
 publish a frame other operators would see; a refusal comes back as a STOMP
 ERROR frame. `StatusService` accordingly has no publish method.
 
-Three topics are pushed:
+Four device and log topics are pushed:
 
 | Topic | Producer | Frame body |
 |---|---|---|
 | `/topic/load-cell` | `device/loadcell/ForceBroadcaster.java` | JSON array of `{timestamp, force}` measurements, flushed once the buffer's oldest sample passes 60 ms (tested on the 20 ms reader tick, so not a fixed rate) and again when the load-cell device closes, so a run's tail never opens the next run's chart |
 | `/topic/frequency-inverter-info` | `device/frequencyinverter/DeviceInfoBroadcaster.java` | JSON `Info` object (speed, motor current/voltage/torque, ...) |
+| `/topic/frequency-inverter-link` | `device/frequencyinverter/DriveLinkBroadcaster.java` | JSON `DriveLinkStatus` `{state: UP\|DOWN\|UNKNOWN, sinceMillis}`, on change only; `useDriveLink` seeds it from `DeviceInfoService.driveLink()` on mount and every socket re-open, and `InfoBoard` (holding the socket whenever someone is signed in) shows *USB link: connected / LOST — reconnecting…* and greys the drive's last values while DOWN |
 | `/topic/logs` | `testrunner/TestLogger.java` (subscribed to via `Status.logObservable`) | plain string per log line |
 
 The frontend's STOMP singleton is `command-deck/src/main/frontend/service/StatusService.ts`
@@ -128,7 +129,7 @@ test-state ordering, warning precedence, the refcount — are pure functions in
 
 Socket consumers, each holding one reference while mounted: the Deck view
 (`views/@index.tsx`), the control board, the run chart (`TestResultGraph`) and
-`InfoBoard` while its "Show status" box is ticked. The Deck view's Start/Stop
+`InfoBoard` while its "Show status" box is ticked, and its link indicator (`useDriveLink`) while someone is signed in. The Deck view's Start/Stop
 take and release its own hold on the server's broadcasting
 (`DeviceInfoService.enable/disable(clientId)`, per view per page load), never the
 socket; InfoBoard holds separately, so either can leave without blinding the other.
@@ -182,7 +183,7 @@ view. Its lifecycle:
 6. **Teardown.** The same `useEffect` returns a cleanup that
    `unsubscribe()`s both observables and calls `disconnectComponent`. The
    socket closes only when that was the last consumer; leaving `/run` while
-   `InfoBoard` still shows status keeps it open.
+   someone is signed in keeps it open for `InfoBoard`'s link indicator.
 7. **Stop & close buttons.** Stop awaits `TestRunnerService.stop()` and stays
    armed if the call fails; Close on a live run asks first and stops only this
    run (`stopRun(id)`), then `reset()` unmounts `<LiveTestResult/>`.
@@ -223,6 +224,7 @@ lifecycle (OQ-23).
 - `command-deck/src/main/frontend/components/dashboard/LiveTestResult.tsx`
 - `command-deck/src/main/frontend/components/dashboard/traceBuffer.ts` (the trace buffer and its gap separator; unit-tested in `command-deck/src/test/frontend/traceBuffer.test.ts`)
 - `command-deck/src/main/frontend/components/dashboard/InfoBoard.tsx` (`/topic/frequency-inverter-info` consumer)
+- `command-deck/src/main/frontend/service/driveLink.ts` (the `/topic/frequency-inverter-link` rules; unit-tested in `command-deck/src/test/frontend/driveLink.test.ts`) and `useDriveLink.ts`
 - `command-deck/src/main/frontend/service/loadCellBatch.ts` (the `/topic/load-cell` batch parser; unit-tested in `command-deck/src/test/frontend/loadCellBatch.test.ts`)
 - `command-deck/src/main/frontend/service/StatusService.ts` and its pure rules in `command-deck/src/main/frontend/service/connectionState.ts`
 - `cms/src/main/frontend/components/dashboard/logBuffer.ts` (the capped run log; unit-tested in `cms/src/test/frontend/logBuffer.test.ts`)

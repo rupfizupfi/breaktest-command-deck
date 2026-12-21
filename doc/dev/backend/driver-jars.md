@@ -183,7 +183,7 @@ declined as not worth it while the repo stays private (see [decisions](../../dec
 - The no-arg constructor **opens the USB device**. There is no unopened instance, so
   a fresh handle means a new object; this is what `DriveProvider` being a factory
   buys, and what tier 2's `stopWithFreshHandle` relies on.
-- **USB arrivals are ignored after open**: that constructor opens a `PnpInertUsbComm`, a `USBComm` subclass with no-op `onAdd`/`onRemove` (BL-198), so a USB arrival never re-initialises a live handle. A replug fails the old handle's next transaction and recovery is a fresh handle (tier 2 or a reconnect; the `usbmodbus` repo's `doc/comms-failure-handling.md`, "Known limits").
+- **USB arrivals never re-initialise a live handle**: that constructor opens a `PnpInertUsbComm`, a `USBComm` subclass whose `onAdd`/`onRemove` only log the vendor's `Drive was added!`/`Drive was removed!` and record the notice (BL-198). **A drive that leaves the bus is a removal, not timeouts** (since usbmodbus `v0.7.0`, device-api 1.8.0; the 2026-10-19 bench incident, umbrella `doc/@work/research/cfw11-usb-link-loss-2026-10-19.md`): the handle closes the dead connection on its I/O thread, reports `DriveLinkState.DOWN`, fails every call at once with `DriveLinkDownException` - a STOP-lane call too, but that stop is held and sent first on the next connection - and reconnects every 500 ms, reporting `UP` with nothing re-energized. An open that finds no device throws `DriveLinkDownException` instead of returning a dead handle (the `usbmodbus` repo's `doc/comms-failure-handling.md`, "Removal and reconnect").
 - `close()` releases it, and only if that instance opened it. The second constructor takes a
   caller-owned `ModbusUsbHelper` and closes nothing — the seam for a virtual Modbus slave or a test double.
 - **Both getter maps have required key sets**: `getMotorData` must carry `speed`, `current`, `voltage`, `torque`; `getControlParameters`
@@ -211,10 +211,10 @@ declined as not worth it while the repo stays private (see [decisions](../../dec
   one decimal travels as tenths (§5.4.3: P0100 = 1.0 s is written as 10), so the driver rounds up
   to 100 ms. It refuses to arm unless P0313 is 1, 2 or 5 (an action that stops the motor). P0313
   is CFG too, so both setters write only a changed value and read it back: a resume over a
-  coasting shaft re-sends identical values and is never refused. **Bench check owed (OQ-85):** the manual scopes P0314,
-  alarm A128 and fault F228 to the RS-232/RS-485 interface ("Serial" visibility) while this driver
-  talks over the drive's USB port. On the bench: confirm the write is accepted, then pull the USB
-  cable mid-run and watch for A128 and the coast.
+  coasting shaft re-sends identical values and is never refused. **It does not supervise USB (OQ-85
+  answered no, bench 2026-10-19):** with P0313 = 2 and P0314 = 2.0 s read back, the drive left the USB
+  bus at motor start and ran on for 48 s, as the manual scopes P0314, A128 and F228 to the
+  RS-232/RS-485 interface ("Serial" visibility); A128 on the keypad was not checked.
 - **`readControlSource` reads P0680 bit 12** (`Cfw11#isRemote`), the drive's actual LOC/REM state —
   WEG 0899.5741 §3, Table 3.3 (p. 14): 0 local, 1 remote. One read, no retry, never `UNKNOWN`. Per
   this bench's P0220 setup, LOCAL is the deck over USB and REMOTE the push-button board (owner, 2026-10-19).

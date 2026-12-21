@@ -28,7 +28,9 @@
  *     hides something from the operator owes a row in the deck's {@code ContractFeature}.</li>
  * <li>A new type is additive and bumps minor, but a plugin that names it cannot load on an older
  *     deck; the skew check's "newer minor" refusal is what keeps it off one.
- *     {@link ch.rupfizupfi.deck.device.api.DriveCommunicationException} (1.4.0) is one.</li>
+ *     {@link ch.rupfizupfi.deck.device.api.DriveCommunicationException} (1.4.0) is one, and
+ *     {@link ch.rupfizupfi.deck.device.api.DriveLinkDownException} (1.8.0), which extends it, another:
+ *     a caller that catches only the older type still catches it.</li>
  * <li>A capability a provider declares is how a default can tell old from new.
  *     {@link ch.rupfizupfi.deck.device.api.Drive#gating()} (1.5.0) answers
  *     {@link ch.rupfizupfi.deck.device.api.DriveGating#CALLER_SERIALIZES} for every older plugin, so

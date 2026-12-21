@@ -7,6 +7,7 @@ import ch.rupfizupfi.deck.device.api.Measurement;
 import ch.rupfizupfi.deck.device.simulated.SimulatedBenchProperties;
 import ch.rupfizupfi.deck.device.simulated.SimulatedFault;
 import ch.rupfizupfi.deck.rig.RigLimits;
+import ch.rupfizupfi.deck.testrunner.run.RunEvent;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -510,6 +511,41 @@ class RunScenarioTest extends SimulatedRunHarness {
         faults.clear(SimulatedFault.DRIVE_STALE_HANDLE);
         assertCommon(run, true);
         assertGolden("drive-stale-handle-tier2", record(run));
+    }
+
+    /**
+     * The 2026-10-19 bench incident on the simulator: the drive leaves the USB bus while the motor
+     * pulls. The run ends FAULT at once with the E-stop message rather than when a call fails; the
+     * plant runs on meanwhile, since its link-loss stop does not supervise USB; the finish's tier 1
+     * fails fast into the dead link, and tier 2 retries its open until the drive is back and stops
+     * it there. No golden: how many opens tier 2 needs is clock-driven.
+     */
+    @Test
+    void aDriveLeavingTheBusMidRunFaultsTheRunAtOnceAndTier2StopsItOnceItIsBack() throws InterruptedException {
+        Run run = start(DESTRUCTIVE_SLOW);
+        run.awaitState(TestState.RUNNING);
+        faults.arm(SimulatedFault.DRIVE_REMOVED);
+        run.awaitState(TestState.FAULT);
+        Thread back = Thread.ofPlatform().start(() -> {
+            try {
+                Thread.sleep(1200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            faults.clear(SimulatedFault.DRIVE_REMOVED);
+        });
+        run.awaitEnd();
+        back.join(5000);
+
+        assertThat(run.state()).isEqualTo(TestState.FAULT);
+        assertThat(run.machine.history().getLast().reason())
+                .startsWith(RunEvent.DriveLinkLost.OPERATOR_MESSAGE);
+        assertThat(runLogLines(run)).anyMatch(line -> line.startsWith(RunEvent.DriveLinkLost.OPERATOR_MESSAGE));
+        SafeStopResult stop = motorSafety.getLastStopResult();
+        assertThat(stop.tier()).isEqualTo(SafeStopResult.Tier.FRESH_HANDLE);
+        assertThat(stop.verified()).isTrue();
+        assertThat(drive.calls()).anyMatch(call -> call.method().equals("open")
+                && "DriveLinkDownException".equals(call.threw()));
     }
 
     @Test

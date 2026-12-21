@@ -62,6 +62,9 @@ the drive has been de-energized.
   this run only.
 - An amber line under the panel means the view is not live — no connection to the machine, or
   no force data for a while. The run on the machine is not affected by the browser.
+- The info panel in the menu shows the frequency inverter's **USB link**. *LOST — reconnecting…*
+  in red means the drive is unreachable and does **not** stop by itself: use the physical E-stop if
+  the motor may be turning. Its readings stay on screen greyed out; they are not live.
 
 ## When the load cell drops out
 
@@ -99,7 +102,7 @@ Shown in the **Execute test** list and on the result page, under the stored name
 | `COMPLETED_WITH_GAPS` | finished after at least one sensor loss — not comparable with a clean run |
 | `INTERRUPTED` | in a sensor-loss hold; one left behind by a crash is marked `ABORTED` at the next start of the app |
 | `ABORTED` | ended by the operator's abort, a hold that expired, or a crash |
-| `FAULT` | ended by a fault — the upper shut-off on a cyclic run, a motor stop the machine could not confirm (the run log then says to use the physical E-stop), or an internal error |
+| `FAULT` | ended by a fault — the upper shut-off on a cyclic run, a motor stop the machine could not confirm (the run log then says to use the physical E-stop), the frequency inverter becoming unreachable over USB (it does **not** stop by itself then: use the physical E-stop), or an internal error |
 
 ## Results, photos and export
 

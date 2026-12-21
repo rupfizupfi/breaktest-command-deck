@@ -4,6 +4,8 @@ import ch.rupfizupfi.deck.device.api.ControlSource;
 import ch.rupfizupfi.deck.device.api.Drive;
 import ch.rupfizupfi.deck.device.api.DriveAsync;
 import ch.rupfizupfi.deck.device.api.DriveGating;
+import ch.rupfizupfi.deck.device.api.DriveLinkState;
+import ch.rupfizupfi.deck.device.api.DriveLinkSubscription;
 import ch.rupfizupfi.deck.device.api.DriveProvider;
 
 import java.time.Duration;
@@ -310,6 +312,17 @@ final class RecordingDriveProvider implements DriveProvider {
         @Override
         public DriveAsync async() {
             return drive.async();
+        }
+
+        /** Not a drive call: reads state, sends nothing, so not recorded. */
+        @Override
+        public DriveLinkState linkState() {
+            return drive.linkState();
+        }
+
+        @Override
+        public DriveLinkSubscription addLinkStateListener(Consumer<DriveLinkState> listener) {
+            return drive.addLinkStateListener(listener);
         }
 
         @Override

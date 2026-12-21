@@ -9,6 +9,8 @@ import ch.rupfizupfi.deck.device.api.DriveClosePendingException;
 import ch.rupfizupfi.deck.device.api.DriveDeadlineException;
 import ch.rupfizupfi.deck.device.api.DriveGating;
 import ch.rupfizupfi.deck.device.api.DriveLane;
+import ch.rupfizupfi.deck.device.api.DriveLinkDownException;
+import ch.rupfizupfi.deck.device.api.DriveLinkState;
 import ch.rupfizupfi.deck.device.api.DriveProvider;
 import ch.rupfizupfi.deck.device.api.StaleStopEpochException;
 import ch.rupfizupfi.deck.device.frequencyinverter.DriveUnavailableException;
@@ -37,6 +39,10 @@ import java.util.function.Function;
  * {@code doc/dev/backend/safety-and-recovery.md}. Escalation is driven
  * by drive responsiveness, never by the clock: tier 1 lets the motor coast, so a still-turning shaft
  * is not evidence of a broken USB handle.
+ * <p>
+ * It watches the drive's link (contract 1.8.0). A DOWN latches the stop and owes the drive a
+ * verified stop; the UP after it pays that debt on a thread of its own, and an energize pays it
+ * first if it is still owed. Nothing that ran before the loss is resumed.
  */
 @Service
 public class MotorSafetyController {
@@ -53,8 +59,32 @@ public class MotorSafetyController {
     /** Speed drop, in rpm, above which the shaft counts as measurably slowing down. */
     private static final int COASTING_DROP_RPM = 10;
 
+    /**
+     * How long tier 2 keeps retrying an open that finds no drive on USB: a drive knocked off the
+     * bus by motor noise re-enumerates within a second or two once the old handle is closed.
+     */
+    static final Duration FRESH_OPEN_RETRY_WINDOW = Duration.ofMillis(3000);
+    static final Duration FRESH_OPEN_RETRY_INTERVAL = Duration.ofMillis(500);
+
+    /** A pause between tier-2 open attempts; a test passes one that does not really sleep. */
+    @FunctionalInterface
+    interface Sleeper {
+        void sleep(Duration duration) throws InterruptedException;
+    }
+
     /** {@link #VERIFY_DEADLINE_MS} outside tests. */
     private final long verifyDeadlineMs;
+    private final Duration freshOpenRetryWindow;
+    private final Duration freshOpenRetryInterval;
+    private final Sleeper sleeper;
+
+    /**
+     * Serializes paying the stop a lost link owes ({@link FrequencyInverterDevice#isLinkLossStopOwed})
+     * between the UP's worker and an energize. While it is owed, no energize runs before it.
+     */
+    private final Object reconnectStopLock = new Object();
+    /** One worker at a time for the UP's stop. */
+    private final AtomicBoolean reconnectStopRunning = new AtomicBoolean(false);
 
     private final FrequencyInverterDevice frequencyInverter;
 
@@ -62,8 +92,10 @@ public class MotorSafetyController {
     private final DriveProvider driveProvider;
 
     /**
-     * Armed on the drive by every {@link #energize}; the drive stops itself after this much silence.
-     * The gated driver that armed it feeds it from its own traffic.
+     * Armed on the drive by every {@link #energize}; the drive is meant to stop itself after this much
+     * silence, and the gated driver that armed it feeds it from its own traffic. Over USB it does not
+     * fire: the CFW11 ran on for 48 s without a link with it armed (OQ-85, bench 2026-10-19), so no
+     * stop path here counts on it.
      */
     private final Duration linkLossTimeout;
 
@@ -118,10 +150,96 @@ public class MotorSafetyController {
     /** With a shorter verify deadline, so a test can run a tier over a silent drive quickly. */
     MotorSafetyController(DeviceService deviceService, DriveProvider driveProvider,
                           DriveLinkProperties driveLinkProperties, long verifyDeadlineMs) {
+        this(deviceService, driveProvider, driveLinkProperties, verifyDeadlineMs, FRESH_OPEN_RETRY_WINDOW,
+                FRESH_OPEN_RETRY_INTERVAL, Thread::sleep);
+    }
+
+    /** With the tier-2 open retry's window, interval and pause under the test's control. */
+    MotorSafetyController(DeviceService deviceService, DriveProvider driveProvider,
+                          DriveLinkProperties driveLinkProperties, long verifyDeadlineMs,
+                          Duration freshOpenRetryWindow, Duration freshOpenRetryInterval, Sleeper sleeper) {
         this.verifyDeadlineMs = verifyDeadlineMs;
         this.frequencyInverter = deviceService.getFrequencyInverter();
         this.driveProvider = driveProvider;
         this.linkLossTimeout = driveLinkProperties.requireLinkLossTimeout();
+        this.freshOpenRetryWindow = freshOpenRetryWindow;
+        this.freshOpenRetryInterval = freshOpenRetryInterval;
+        this.sleeper = sleeper;
+        frequencyInverter.addLinkStateListener(this::onLinkState);
+    }
+
+    /**
+     * On the provider's thread or an opening one, so it only flips flags and hands work off. A DOWN
+     * latches like an operator Stop - no reversal, setpoint or energize of the current run reaches
+     * the drive again; the device records the verified stop it owes, and the UP pays it.
+     */
+    private void onLinkState(DriveLinkState state) {
+        if (state == DriveLinkState.DOWN) {
+            String reason = "the drive's USB link is down";
+            synchronized (latchLock) {
+                if (!stopLatched.getAndSet(true)) {
+                    stopReason = reason;
+                }
+            }
+            logger.error("motor safety stop latched: {}; the drive does NOT stop by itself on a lost USB"
+                    + " link, a verified stop is sent once it is back", reason);
+        } else if (state == DriveLinkState.UP && frequencyInverter.isLinkLossStopOwed()
+                && reconnectStopRunning.compareAndSet(false, true)) {
+            Thread.ofPlatform().daemon().name("drive-reconnect-stop").start(() -> {
+                try {
+                    payReconnectStop("the drive's USB link came back");
+                } finally {
+                    reconnectStopRunning.set(false);
+                }
+            });
+        }
+    }
+
+    /**
+     * The verified stop owed since the link went DOWN, over the handle the device holds: the stop,
+     * then the read-back of the control word and the speed ({@link #verifyStopped}). Logged either
+     * way; the debt is paid only when the drive read back de-energized. Never latches and never
+     * escalates: a run the loss ended already did both.
+     *
+     * @return true when nothing is owed any more
+     */
+    private boolean payReconnectStop(String why) {
+        synchronized (reconnectStopLock) {
+            if (!frequencyInverter.isLinkLossStopOwed()) {
+                return true;
+            }
+            if (frequencyInverter.linkState() == DriveLinkState.DOWN) {
+                return false;
+            }
+            try {
+                boolean wasEnergized = motorEnergized.get();
+                TierOutcome outcome = frequencyInverter.queryDrive(drive -> {
+                    String problems = commandStop(drive);
+                    return describe(SafeStopResult.Tier.EXISTING_HANDLE, "reconnected handle", problems,
+                            verifyStopped(drive), null, wasEnergized);
+                });
+                SafeStopResult result = outcome.result();
+                if (result.verified()) {
+                    logger.warn("verified stop after a lost drive link ({}): {}", why, result.detail());
+                } else if (result.driveResponsive()) {
+                    logger.warn("stop after a lost drive link ({}) de-energized the drive, standstill not yet"
+                            + " confirmed: {}", why, result.detail());
+                } else {
+                    logger.error("stop after a lost drive link ({}) NOT confirmed, the motor may still be"
+                            + " running - USE THE PHYSICAL E-STOP: {}", why, result.detail());
+                }
+                if (result.driveResponsive()) {
+                    frequencyInverter.linkLossStopDelivered();
+                }
+            } catch (DriveUnavailableException e) {
+                // No handle: the next open's UP, or the next energize, pays it.
+                logger.info("stop owed after a lost drive link not sent yet ({}): {}", why, e.getMessage());
+            } catch (Throwable t) {
+                logger.error("stop after a lost drive link ({}) failed, the motor may still be running -"
+                        + " USE THE PHYSICAL E-STOP", why, t);
+            }
+            return !frequencyInverter.isLinkLossStopOwed();
+        }
     }
 
     /** Lets a test land a stop exactly between a fenced call's latch check and its submit. */
@@ -219,11 +337,19 @@ public class MotorSafetyController {
      * the group, so the energize fails without starting the motor. Fail-safe, and no program commands
      * 0 rpm (BL-156).
      *
+     * <p>
+     * After a lost link, the verified stop owed since then runs first, here, and a stop it cannot
+     * confirm refuses the energize: the first thing a drive that came back gets is a stop.
+     *
      * @throws IllegalStateException if a safety stop has been requested or overtook the group, the
-     *                               plugin does not gate its own calls, or the drive cannot arm its
-     *                               link-loss stop
+     *                               plugin does not gate its own calls, the drive cannot arm its
+     *                               link-loss stop, or the stop owed after a lost link is unconfirmed
      */
     public void energize(Consumer<Drive> action) {
+        if (!payReconnectStop("before an energize")) {
+            throw new IllegalStateException("refusing to energize the motor: the drive's USB link was lost"
+                    + " and the stop owed since then could not be confirmed yet");
+        }
         frequencyInverter.withDrive(drive -> {
             refuseUngated(drive, "energize the motor");
             boolean ran;
@@ -436,6 +562,10 @@ public class MotorSafetyController {
                     result.motorSpeedRpm(), result.tier(), reason, result.detail());
         }
 
+        if (result.driveResponsive()) {
+            // The drive read back de-energized: whatever a lost link owed it is paid.
+            frequencyInverter.linkLossStopDelivered();
+        }
         synchronized (latchLock) {
             lastResult = result;
             lastResultRetryable = retryable;
@@ -458,6 +588,12 @@ public class MotorSafetyController {
             return TierOutcome.wedged(wasEnergized, "existing handle unreachable, the stop missed its "
                     + DriveLane.STOP_DEADLINE_MILLIS + " ms deadline behind a transaction still in flight"
                     + " (it goes out once that transaction ends): " + e.getMessage());
+        } catch (DriveLinkDownException e) {
+            // The USB link is gone: every further call on this handle fails at once, so tier 1 has
+            // nothing left to re-send into. Straight on to tier 2, which retries a fresh open.
+            logger.error("safeStop could not reach the drive, its USB link is down: {}", e.getMessage());
+            return TierOutcome.unresponsive(SafeStopResult.Tier.EXISTING_HANDLE, null, wasEnergized,
+                    "existing handle's USB link is down, the stop could not reach the drive: " + e.getMessage());
         } catch (DriveUnavailableException e) {
             // No handle open: tier 1 does not apply; not a hardware fault.
             return TierOutcome.unresponsive(SafeStopResult.Tier.EXISTING_HANDLE, null, wasEnergized,
@@ -522,7 +658,7 @@ public class MotorSafetyController {
             } else {
                 Drive fresh = null;
                 try {
-                    fresh = driveProvider.open();
+                    fresh = openFreshHandle();
                     commandProblems.set(commandStop(fresh));
                     outcome.set(verifyStopped(fresh));
                 } finally {
@@ -561,6 +697,47 @@ public class MotorSafetyController {
     }
 
     /**
+     * Tier 2's open, after the old handle's close returned: an open that finds no drive on USB
+     * ({@link DriveLinkDownException}) is retried every {@link #freshOpenRetryInterval} for
+     * {@link #freshOpenRetryWindow}, since a drive that dropped off the bus re-enumerates only once
+     * nothing holds its old handle. Any other failure ends the tier at once. Deaf to interrupts like
+     * the lifecycle-lock wait - an operator Stop must not cut a stop short - and restores the flag.
+     */
+    private Drive openFreshHandle() {
+        long deadline = System.nanoTime() + freshOpenRetryWindow.toNanos();
+        boolean interrupted = false;
+        int attempts = 0;
+        try {
+            while (true) {
+                attempts++;
+                try {
+                    Drive opened = driveProvider.open();
+                    if (attempts > 1) {
+                        logger.warn("tier 2 found the drive on USB again at open attempt {}", attempts);
+                    }
+                    return opened;
+                } catch (DriveLinkDownException e) {
+                    if (System.nanoTime() - deadline >= 0) {
+                        throw new DriveLinkDownException("no drive on USB after " + attempts + " open attempt(s)"
+                                + " over " + freshOpenRetryWindow.toMillis() + " ms: " + e.getMessage(), e);
+                    }
+                    logger.warn("tier 2 open attempt {} found no drive on USB, retrying in {} ms: {}",
+                            attempts, freshOpenRetryInterval.toMillis(), e.getMessage());
+                }
+                try {
+                    sleeper.sleep(freshOpenRetryInterval);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /**
      * Tier 3: nothing in software could confirm a stop, so it only logs. The hardware kill line it
      * would pull is a paired task in {@code safety-and-recovery.md}.
      */
@@ -575,10 +752,9 @@ public class MotorSafetyController {
                 : " | tier 2 (FRESH_HANDLE) not attempted: " + tier2Detail
                 + " | tier 3 (operator escalation): tier 1 failed and tier 2 could not run")
                 + ", motor may still be "
-                + "running - USE THE PHYSICAL E-STOP. Do not count on the drive stopping itself: its "
-                + "link-loss stop, armed at energize, removes general enable only once no request has "
-                + "reached it for " + linkLossTimeout.toMillis() + " ms, so a deck that still reaches "
-                + "the drive keeps it from firing, and it never reacts to loss of the load cell.";
+                + "running - USE THE PHYSICAL E-STOP. The drive does NOT stop by itself: its link-loss "
+                + "stop does not supervise the USB link (observed on the bench 2026-10-19, OQ-85), and "
+                + "nothing on the drive reacts to loss of the load cell.";
         logger.error("safeStop escalated to the operator after {}. Last measured motor speed: {} rpm. {}",
                 tier2Ran ? "both software tiers ran" : "tier 1 failed and tier 2 could not run",
                 lastSpeed, detail);
@@ -650,12 +826,14 @@ public class MotorSafetyController {
      *
      * @throws DriveDeadlineException if the stop missed its deadline: the handle is wedged, and tier 1
      *                                sends nothing more over it
+     * @throws DriveLinkDownException if the handle's USB link is gone: nothing more can reach the
+     *                                drive over it
      */
     private String commandStop(Drive drive) {
         try {
             drive.stop();
             return "";
-        } catch (DriveDeadlineException e) {
+        } catch (DriveDeadlineException | DriveLinkDownException e) {
             throw e;
         } catch (Throwable t) {
             logger.warn("the stop command failed during safeStop", t);
@@ -707,6 +885,12 @@ public class MotorSafetyController {
                 } else {
                     consecutiveStopped = 0;
                 }
+            } catch (DriveLinkDownException e) {
+                // The link went during the verify: every further call fails at once, so stop here
+                // and let the tier report an unresponsive drive.
+                logger.warn("the drive's USB link went down during stop verification: {}", e.getMessage());
+                return new VerifyOutcome(false, firstSpeed != null, false, deEnergizeConfirmed, reissues,
+                        firstSpeed, lastSpeed);
             } catch (Throwable t) {
                 // Keep trying until the deadline, but a failed read breaks the run of quiet samples.
                 consecutiveStopped = 0;
@@ -719,6 +903,10 @@ public class MotorSafetyController {
                     reissues++;
                     try {
                         deEnergize(drive);
+                    } catch (DriveLinkDownException e) {
+                        logger.warn("the drive's USB link went down during stop verification: {}", e.getMessage());
+                        return new VerifyOutcome(false, firstSpeed != null, false, false, reissues,
+                                firstSpeed, lastSpeed);
                     } catch (Throwable t) {
                         logger.debug("re-sending the de-energize write failed during stop verification", t);
                     }

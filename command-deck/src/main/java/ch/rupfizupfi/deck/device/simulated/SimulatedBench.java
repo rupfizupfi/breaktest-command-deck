@@ -383,6 +383,11 @@ public class SimulatedBench {
         if (timeout <= 0 || linkLossTripped || nowNanos - lastRequestNanos <= timeout) {
             return;
         }
+        if (faults.isActive(SimulatedFault.DRIVE_REMOVED)) {
+            // As the CFW11 over USB: its watchdog does not supervise the USB link (OQ-85), so a drive
+            // that left the bus runs on.
+            return;
+        }
         linkLossTripped = true;
         if (!generalEnabled && !started) {
             // Between runs: the real drive raises its alarm, but there is nothing to stop.

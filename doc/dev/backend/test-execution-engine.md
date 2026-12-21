@@ -144,13 +144,14 @@ and enqueues `Abort`; `resumeTest()` commits `RESUMING`, enqueues `ResumeAccepte
 
 `RunLoop` (`command-deck/src/main/java/ch/rupfizupfi/deck/testrunner/run/RunLoop.java`)
 consumes a sealed `RunEvent` — `LimitCrossed`, `TimedTurn`, `OperatorStop`,
-`Abort`, `CeilingTripped`, `WatchdogFailed`, `PersistenceFailed`, `SensorLost`,
+`Abort`, `CeilingTripped`, `WatchdogFailed`, `PersistenceFailed`, `DriveLinkLost`, `SensorLost`,
 `Recovered`, `ResumeAccepted`, `Tick` — and is the only thread that runs program code, entry
 actions and the teardown. It holds no lock while it waits.
 
 * **State is committed where the cause is seen**; the event tells the loop to
   act. Operator commands commit on their request thread, a trip or a sensor
-  loss in `RunLoop#accept` on the measurement thread after it de-energized. The
+  loss in `RunLoop#accept` on the measurement thread after it de-energized, a
+  lost drive link on the driver's thread ([`testrunner-architecture.md`](testrunner-architecture.md#a-lost-drive-link)). The
   loop's own transitions are refused once the run is terminal, so an Abort
   committed first wins over a finish the loop computes afterwards.
 * **The state rule is the dispatch gate**: `LimitCrossed` and `TimedTurn` act

@@ -4,6 +4,8 @@ import ch.rupfizupfi.deck.data.SettingRepository;
 import ch.rupfizupfi.deck.device.api.DriveProvider;
 import ch.rupfizupfi.deck.device.api.LoadCellStreamProvider;
 import ch.rupfizupfi.deck.device.frequencyinverter.DeviceInfoBroadcaster;
+import ch.rupfizupfi.deck.device.frequencyinverter.DriveLinkBroadcaster;
+import ch.rupfizupfi.deck.device.frequencyinverter.DriveLinkStatus;
 import ch.rupfizupfi.deck.device.frequencyinverter.FrequencyInverterDevice;
 import ch.rupfizupfi.deck.device.loadcell.ForceBroadcaster;
 import ch.rupfizupfi.deck.device.loadcell.LoadCellDevice;
@@ -19,6 +21,7 @@ public class DeviceService {
     private final FrequencyInverterDevice frequencyInverter;
     private final LoadCellDevice loadCell;
     private final DeviceInfoBroadcaster deviceInfoBroadcaster;
+    private final DriveLinkBroadcaster driveLinkBroadcaster;
     private final SettingRepository settingRepository;
 
     /**
@@ -33,6 +36,10 @@ public class DeviceService {
         loadCell = new LoadCellDevice(sessionAwareView(loadCellStreamProvider, sessionAware.getIfAvailable()));
         loadCell.registerObserver(new ForceBroadcaster(template));
         deviceInfoBroadcaster = new DeviceInfoBroadcaster(template);
+        driveLinkBroadcaster = new DriveLinkBroadcaster(template);
+        // Register, then read: the device does not replay its current state to a new listener.
+        frequencyInverter.addLinkStateListener(driveLinkBroadcaster::onChange);
+        driveLinkBroadcaster.onChange(frequencyInverter.linkState());
     }
 
     /**
@@ -55,6 +62,11 @@ public class DeviceService {
 
     public FrequencyInverterDevice getFrequencyInverter() {
         return frequencyInverter;
+    }
+
+    /** The drive's USB link as last reported, for a browser that missed the broadcasts. */
+    public DriveLinkStatus driveLinkStatus() {
+        return driveLinkBroadcaster.current();
     }
 
     public LoadCellDevice getLoadCell() {

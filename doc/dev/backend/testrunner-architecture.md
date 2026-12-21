@@ -16,6 +16,7 @@ like this, and what was rejected: [`../decisions.md`](../../decisions.md#test-ru
 - [The structure lock — `ArchitectureTest`](#the-structure-lock--architecturetest)
 - [Constraints the structure keeps](#constraints-the-structure-keeps)
 - [A full inbound queue is a dead loop](#a-full-inbound-queue-is-a-dead-loop)
+- [A lost drive link](#a-lost-drive-link)
 - [Safety invariant register](#safety-invariant-register)
 - [Still owed](#still-owed)
 
@@ -72,7 +73,7 @@ loop de-energizes through the first and reports through the second; above it, it
    `SensorLost`; `RunLoop#accept` commits `SENSOR_LOST` on that thread. Hold entry, `SAFE_HOLD`,
    the reconnector worker, the hold deadline and the re-broadcast `Tick` are the loop's; a Resume
    commits `RESUMING` under `ResumeGates` and the loop runs the resume sequence (I11).
-5. Any ending — verdict, `OperatorStop`, `Abort`, a trip, `PersistenceFailed` — runs `safeStop`,
+5. Any ending — verdict, `OperatorStop`, `Abort`, a trip, `PersistenceFailed`, `DriveLinkLost` — runs `safeStop`,
    both teardowns, `onFinished(cause)`, `FINISHED` unless already terminal; the terminal entry
    re-asserts the stop, disconnects the drive, closes a gap still open and records the outcome.
 
@@ -123,6 +124,30 @@ batch is handled as a dead loop (I3): the driver's reader thread de-energizes th
 stalls the consumer on a latch, fills the queue, and asserts the stop on the reader thread before
 the event, once.
 
+## A lost drive link
+
+The drive's USB link going DOWN (device-api 1.8.0) is a safety event with no de-energize to make
+first: nothing reaches the drive, and the drive does not stop by itself on a lost USB link (OQ-85,
+[`safety-and-recovery.md`](safety-and-recovery.md#safe-stop-motorsafetycontroller-the-driver-gates-every-call)).
+`FrequencyInverterDevice` subscribes to each handle's link as it opens, closes the subscription
+on every path that drops the handle (disconnect, tier 2, `invalidateConnection`), and fans each
+change out to its own listeners, keeping a DOWN until a handle reports UP:
+
+- `MotorSafetyController` latches the stop on a DOWN, and the device owes the drive a verified
+  stop (`isLinkLossStopOwed`). The UP after it pays that on a `drive-reconnect-stop` thread -
+  `Drive#stop()`, then tier 1's read-back - and logs the outcome; any stop that reads the drive
+  back de-energized pays it too, and an energize pays it first or refuses. Nothing is resumed.
+- `RunDevices` posts one `RunEvent.DriveLinkLost` from its connect to its destroy, also when the
+  link is already down at connect. `RunLoop#accept` commits `FAULT` "drive unreachable over USB -
+  the drive does NOT stop by itself on a lost USB link - USE THE PHYSICAL E-STOP" on the provider's
+  thread; the loop logs it and ends the run through its normal stop, whose tier 1 fails fast into
+  the dead link and whose tier 2 retries its open for 3 s. In any state: a hold cannot resume
+  without its drive. The info poll only logs the outage once.
+
+A plugin built before 1.8.0 always answers UP, so a lost link shows only as failing calls; the
+deck warns at startup (`ContractFeature.DRIVE_LINK_STATE`). `SimulatedFault.DRIVE_REMOVED` runs
+it end to end (`RunScenarioTest#aDriveLeavingTheBusMidRun…`).
+
 ## Safety invariant register
 
 The safety rules the run path must keep. Code comments and tests cite them by id (`I3`, `I13`,
@@ -152,6 +177,7 @@ proves it.
 | I19 | The link-loss stop is armed before the energize action; a drive that cannot arm it is not energized | `MotorSafetyController#armLinkLossStop` inside `#energize` |
 | I20 | The force CSV is byte-identical, one file across a hold, flushed before the gap record | `TraceWriter` (row format, `flush(bound)`), `MeasurementLoop#sensorLost` |
 | I21 | A run with an unrunnable parameter faults before any device is touched | `RunParameters#requireRunnable` in `TestRunnerThread#start` (the STARTING entry) |
+| I22 | A lost drive link ends the run `FAULT` at once with the E-stop message, in every state, and is never resumed; the link's return gets a verified stop before any energize | `RunDevices#connectDrive`, `RunLoop#accept` (`DriveLinkLost`), `MotorSafetyController#onLinkState` / `#payReconnectStop` / `#energize`, `FrequencyInverterDevice#isLinkLossStopOwed` |
 
 ## Still owed
 

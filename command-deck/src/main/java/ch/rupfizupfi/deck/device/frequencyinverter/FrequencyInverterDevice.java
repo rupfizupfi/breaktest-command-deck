@@ -6,6 +6,9 @@ import ch.rupfizupfi.deck.device.api.DriveClosePendingException;
 import ch.rupfizupfi.deck.device.api.DriveCommunicationException;
 import ch.rupfizupfi.deck.device.api.DriveGating;
 import ch.rupfizupfi.deck.device.api.DriveLane;
+import ch.rupfizupfi.deck.device.api.DriveLinkDownException;
+import ch.rupfizupfi.deck.device.api.DriveLinkState;
+import ch.rupfizupfi.deck.device.api.DriveLinkSubscription;
 import ch.rupfizupfi.deck.device.api.DriveProvider;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -13,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,6 +45,12 @@ import java.util.function.Function;
  * handle lost in one section of the monitor, so no {@code connect()} lands in between.
  * {@link #openConnection} never opens over a live handle, nor while a handle whose close is still
  * pending holds the port. Together: at most one session on the drive at any time (OQ-50).
+ * <p>
+ * It watches the open handle's link ({@link Drive#addLinkStateListener}, contract 1.8.0) from the
+ * moment the handle opens until it is dropped, and reports each change to the deck's own listeners
+ * ({@link #addLinkStateListener}): a run ends on a DOWN, and the safety controller owes a verified
+ * stop on the UP after it. A lost USB link is a safety event, not a comms hiccup: the drive does
+ * not stop by itself when its USB link is lost (OQ-85, bench 2026-10-19).
  */
 public class FrequencyInverterDevice extends Device {
     private static final Logger logger = LoggerFactory.getLogger(FrequencyInverterDevice.class);
@@ -86,6 +96,25 @@ public class FrequencyInverterDevice extends Device {
     private volatile boolean pollWasFailing = false;
     /** Throttles observer-failure logging to one line per outage, volatile for the same reason. */
     private volatile boolean observerWasFailing = false;
+    /** Throttles "link down" poll logging to one line per outage, volatile for the same reason. */
+    private volatile boolean linkWasDown = false;
+
+    /** The deck's link listeners; called under {@link #linkLock}, in order, one change at a time. */
+    private final List<Consumer<DriveLinkState>> linkListeners = new CopyOnWriteArrayList<>();
+    /** Orders the link reports from the provider's thread and from a thread opening a handle. */
+    private final Object linkLock = new Object();
+    /**
+     * The link state last reported to {@link #linkListeners}, null before any handle reported one.
+     * Kept across a dropped handle: a DOWN stays DOWN until a handle reports UP.
+     */
+    private volatile DriveLinkState reportedLink;
+    /** The open handle's link subscription; guarded by the instance monitor, closed with the handle. */
+    private DriveLinkSubscription handleLink;
+    /**
+     * Set by every reported DOWN, cleared by {@link #linkLossStopDelivered()}: the drive is owed a
+     * verified stop once it is back. Kept here, with the one drive, rather than in each caller.
+     */
+    private final AtomicBoolean linkLossStopOwed = new AtomicBoolean();
 
     public FrequencyInverterDevice(DriveProvider driveProvider) {
         this.driveProvider = driveProvider;
@@ -123,12 +152,114 @@ public class FrequencyInverterDevice extends Device {
         var stale = drive;
         if (stale != null) {
             drive = null;
+            unwatchLink();
             logger.warn("Opening the drive while an earlier handle is still open; closing that "
                     + "one first so only one USB session exists");
             refuseWhilePending(close(stale, "the stale drive handle before re-opening"));
         }
-        drive = driveProvider.open();
+        Drive opened;
+        try {
+            opened = driveProvider.open();
+        } catch (DriveLinkDownException e) {
+            // Contract 1.8.0: no drive on its transport. Reported, so a stop is owed once it is back.
+            reportLink(DriveLinkState.DOWN);
+            throw e;
+        }
+        drive = opened;
+        watchLink(opened);
         tryStartThread();
+    }
+
+    /**
+     * Subscribes before reading the state, as the contract asks, so no change is lost in between.
+     * The listener ignores a handle this device no longer holds. Under the instance monitor.
+     */
+    private void watchLink(Drive handle) {
+        try {
+            handleLink = handle.addLinkStateListener(state -> {
+                if (drive == handle) {
+                    reportLink(state);
+                }
+            });
+            reportLink(handle.linkState());
+        } catch (RuntimeException e) {
+            // A handle that cannot report its link still drives; a lost link then shows as failing calls.
+            logger.warn("Could not watch the drive handle's link state, a lost USB link will only show as"
+                    + " failing calls", e);
+        }
+    }
+
+    /** Under the instance monitor, whenever {@code drive} is dropped, before that handle closes. */
+    private void unwatchLink() {
+        var subscription = handleLink;
+        handleLink = null;
+        if (subscription != null) {
+            try {
+                subscription.close();
+            } catch (RuntimeException e) {
+                logger.debug("Closing the drive link subscription failed", e);
+            }
+        }
+    }
+
+    /** Reports a change to the deck's listeners, once and in order; a repeat is dropped. */
+    private void reportLink(DriveLinkState state) {
+        if (state == null) {
+            return;
+        }
+        synchronized (linkLock) {
+            DriveLinkState previous = reportedLink;
+            if (previous == state) {
+                return;
+            }
+            reportedLink = state;
+            if (state == DriveLinkState.DOWN) {
+                linkLossStopOwed.set(true);
+                logger.error("Frequency inverter link is DOWN: the drive is unreachable over USB and does NOT"
+                        + " stop by itself on a lost USB link - if the motor may be running, USE THE PHYSICAL"
+                        + " E-STOP");
+            } else if (previous == DriveLinkState.DOWN) {
+                logger.warn("Frequency inverter link is UP again; nothing that ran before the loss is resumed");
+            }
+            for (Consumer<DriveLinkState> listener : linkListeners) {
+                try {
+                    listener.accept(state);
+                } catch (RuntimeException e) {
+                    logger.warn("Drive link listener {} failed on {}", listener.getClass().getName(), state, e);
+                }
+            }
+        }
+    }
+
+    /**
+     * The drive's link as last reported by a handle this device opened, or null before any did. A
+     * DOWN outlives its handle until a handle reports UP.
+     */
+    public DriveLinkState linkState() {
+        return reportedLink;
+    }
+
+    /** True from a reported DOWN until a stop read the drive back de-energized. */
+    public boolean isLinkLossStopOwed() {
+        return linkLossStopOwed.get();
+    }
+
+    /** A stop read the drive back de-energized: nothing a lost link owed it is left. */
+    public void linkLossStopDelivered() {
+        if (linkLossStopOwed.getAndSet(false)) {
+            logger.info("The stop owed to the frequency inverter since its USB link was lost was delivered");
+        }
+    }
+
+    /**
+     * Registers {@code listener} for every change of {@link #linkState()} from now on, across
+     * handles. Called on the provider's thread or on the thread opening a handle, one change at a
+     * time and in order, so it must return quickly and must not wait on this device. The current
+     * state is not replayed: register, then read {@link #linkState()}.
+     */
+    public DriveLinkSubscription addLinkStateListener(Consumer<DriveLinkState> listener) {
+        linkListeners.add(Objects.requireNonNull(listener, "listener"));
+        return () -> linkListeners.remove(listener);
     }
 
     protected synchronized void tryStartThread() {
@@ -166,6 +297,7 @@ public class FrequencyInverterDevice extends Device {
         retryPendingCloses("the previous drive handle, whose close was pending, on disconnect");
         var handle = drive;
         drive = null;
+        unwatchLink();
         if (handle != null) {
             // Dropped even when the close fails.
             close(handle, "the drive handle on disconnect");
@@ -290,6 +422,7 @@ public class FrequencyInverterDevice extends Device {
         var handle = drive;
         // Unconditional, so withDrive/queryDrive cannot reuse an untrusted handle.
         drive = null;
+        unwatchLink();
         if (handle == null) {
             return pendingCloses.isEmpty() ? HandleClose.NONE : HandleClose.PENDING;
         }
@@ -443,12 +576,26 @@ public class FrequencyInverterDevice extends Device {
                     pollWasFailing = false;
                     logger.info("Frequency inverter answered again, resuming info polling");
                 }
+                if (linkWasDown) {
+                    linkWasDown = false;
+                    logger.info("Frequency inverter reachable over USB again, resuming info polling");
+                }
             } catch (DriveUnavailableException e) {
                 // Handle closed, typically after a safe-stop escalation. Logged once per outage,
                 // since observers keep showing the last Info.
                 if (!driveWasUnavailable) {
                     driveWasUnavailable = true;
                     logger.warn("Drive handle is not open, info polling is idle until it reopens");
+                }
+            } catch (DriveLinkDownException e) {
+                // The transport is gone and the driver is reconnecting: unreachable, not slow. The
+                // link listeners carry the safety reaction; the poll only logs it, once per outage.
+                if (!linkWasDown) {
+                    linkWasDown = true;
+                    logger.warn("Frequency inverter unreachable, its USB link is down ({}); info polling is"
+                            + " idle until the driver reconnects", describeCause(e));
+                } else {
+                    logger.debug("Frequency inverter unreachable: {}", describeCause(e));
                 }
             } catch (DriveCommunicationException e) {
                 // The link, not the drive: named by the driver's own cause, which the wrapper only

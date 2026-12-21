@@ -90,12 +90,15 @@ wedged, or the old handle's transfer still held the port), `NONE` that the dispa
    read-back *and* standstill, and responsiveness — the gate to tier 2 — is judged by the read-back.
    A stop that misses its 1500 ms deadline (`DriveDeadlineException`) is **wedged**: nothing more is
    read and tier 3 follows directly, as a fresh handle beside the transaction in flight would be a
-   second session (OQ-50); the queued stop still goes out once that transaction ends. Any other comms
-   failure is a lossy link: verification runs, tier 2 may follow.
+   second session (OQ-50); the queued stop still goes out once that transaction ends. A stop refused
+   with `DriveLinkDownException` (USB link gone, 1.8.0) goes straight to tier 2, as does a link lost
+   mid-verify; any other comms failure is a lossy link: verification runs, tier 2 may follow.
 2. Fresh re-enumeration, all under the device's lifecycle lock and instance monitor
    (`FrequencyInverterDevice#runExclusive`), so no `connect()`, `disconnect()` or `reset()` lands
    inside: close the old handle, open, stop, verify, close, then `invalidateConnection` marks the
-   handle lost (holders keep their references, OQ-68) and the next `connect()` re-opens. The old
+   handle lost (holders keep their references, OQ-68) and the next `connect()` re-opens. An open that finds
+   no drive (`DriveLinkDownException`) is retried every 500 ms for 3 s (`FRESH_OPEN_RETRY_*`): a drive
+   off the bus re-enumerates only once its old handle is closed. The old
    close waits at most 1500 ms ([device-api 1.6.0](device-api.md#the-call-gate-150)); with its
    transfer still in flight, `closeDriveHandle()` answers `PENDING`, **no fresh handle opens**, tier 2
    reports "not attempted", and the queued stops go out when the transfer ends. The port closes no
@@ -115,7 +118,7 @@ wedged, or the old handle's transfer still held the port), `NONE` that the dispa
    failed at once reports within 3000 ms. That result alone is **not replayed**: the next `safeStop`
    of the run runs the ladder again, since the holder may be a `connect()` that leaves a working
    handle for tier 1. Accepted cost: behind a `disconnect()` paying its whole ~5 s, tier 3 comes
-   before a fresh stop could have run; the armed link-loss stop is the backstop. A second stop
+   before a fresh stop could have run, with no drive-side backstop over USB (item 3). A second stop
    caller behind another caller's tier 2 gets the same bounded tier 3, a false alarm. The first
    caller's result usually overwrites it; nothing orders the two writes when the first finishes
    right at the bound, and a false tier 3 written last is retryable, so the next `safeStop` runs
@@ -123,18 +126,16 @@ wedged, or the old handle's transfer still held the port), `NONE` that the dispa
    bounds (`aTierTwoBehindAConnectWedgedInOpen…`, `…BehindADisconnectWedgedInClose…`,
    `aSecondStopCallerBehindAnotherTierTwo…`), `FrequencyInverterDeviceTest` and `DeviceTest` the
    lock; `RunScenarioTest` runs it end to end.
-3. Backstops: the drive's own **link-loss stop** — load-bearing, keep it. Every energize group arms
-   it first: the communication-error action (`Drive.COMMUNICATION_ERROR_DISABLE_VIA_GENERAL_ENABLE`),
-   then the timeout (`Drive#enableLinkLossStop`, `deck.drive.link-loss-timeout`, bounds in
-   `DriveLinkProperties`); a drive that cannot arm it is not energized. Silence past the timeout (JVM
-   hang, USB loss, a wedged transaction) makes the drive remove general enable by itself. The gated
-   driver that armed it feeds it: any telegram resets P0314, and it injects one read only after a
-   third of the timeout without traffic, paused from a de-energizing write to the next arm
-   (usbmodbus `LinkKeepAlive`, the simulator's `SimulatedLinkKeepAlive`); the deck sends no
-   keep-alive. It never reacts to load-cell loss; whether the CFW11 applies it to USB is a bench
-   check ([`driver-jars.md`](driver-jars.md#usbmodbusjar--frequency-inverter)).
+3. The drive's **link-loss stop is no backstop over USB**. Every energize group still arms it first
+   (communication-error action `Drive.COMMUNICATION_ERROR_DISABLE_VIA_GENERAL_ENABLE`, then
+   `Drive#enableLinkLossStop`, `deck.drive.link-loss-timeout`, bounds in `DriveLinkProperties`; a
+   drive that cannot arm it is not energized) and the gated driver feeds it (`LinkKeepAlive`,
+   `SimulatedLinkKeepAlive`). But the CFW11 left the USB bus with P0313 = 2 and P0314 = 2.0 s read
+   back and ran on for 48 s (bench, 2026-10-19; OQ-85 answered no, [`driver-jars.md`](driver-jars.md#usbmodbusjar--frequency-inverter)):
+   nothing on the drive stops the motor on a lost USB link or on load-cell loss. How the deck reacts
+   to a lost link instead: [`testrunner-architecture.md`](testrunner-architecture.md#a-lost-drive-link).
 
-**The bus stop is latency; P0313/P0314 and a hardwired channel are the guarantee** (a bus stop is
+**The bus stop is latency; only a hardwired channel would be the guarantee** (a bus stop is
 ordinary communication under IEC 61800-5-2's black channel). That channel — unused relay 2 of
 `FourWayRelaySwitch` on the CFW11 general-enable/STO input — is **out of scope** (relay firmware
 extension); tier 3 logs and escalates to the operator only.
@@ -183,8 +184,8 @@ the watchdog) is re-done as the link may have dropped since the gate. A Stop, Ab
 `RESUME_FAILED`, `SUPERSEDED` (the next loss came first), the terminal state of a run that ended
 holding; `HOLDING` = died.
 
-**Tier 3 is never claimed as a stop**: the motor may run until the drive's link-loss stop (P0314)
-fires. All-tier failure ends the run `FAULT` with no resume path; the UI says to use the physical
+**Tier 3 is never claimed as a stop**: the motor may run on, as nothing on the drive stops it over
+USB (OQ-85). All-tier failure ends the run `FAULT` with no resume path; the UI says to use the physical
 E-stop, as does the log, a gap records `stopVerified=false`, and `TestStateMessage` has no tier
 field, so that log line is the signal. The operator's Stop is never swallowed during a hold:
 `OperatorStop` is an event type of its own, handled in every state, so nothing queued ahead of it

@@ -2,6 +2,7 @@ package ch.rupfizupfi.deck.device.api;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
@@ -18,6 +19,10 @@ import java.util.function.Consumer;
  * {@link DriveGating#DRIVER_SERIALIZES} one takes calls from any thread and dispatches them by
  * {@link DriveLane}, a stop first, and feeds the link watchdog it armed
  * ({@link #enableLinkLossStop}).
+ * <p>
+ * A handle whose connection is gone says so ({@link #linkState()}, {@link #addLinkStateListener},
+ * since contract 1.8.0) and fails every call but a stop at once with
+ * {@link DriveLinkDownException}, while the provider reconnects by itself.
  * <p>
  * No vendor type may appear in this package, so the deck compiles without
  * {@code drivers/usbmodbus.jar}. See
@@ -280,6 +285,49 @@ public interface Drive {
                 + " was built against device-api older than 1.5.0 and cannot " + what
                 + ": it does not gate its own calls. Rebuild the driver plugin against this contract"
                 + " and replace its jar.");
+    }
+
+    /**
+     * Whether this handle's connection to the drive exists right now; see {@link DriveLinkState}.
+     * Cheap and non-blocking: it reads state, it sends nothing.
+     * <p>
+     * Added in contract 1.8.0 as a default method. The fallback answers {@link DriveLinkState#UP}
+     * whatever the link does: an older plugin cannot report a lost link, only fail each call on it,
+     * so the deck warns at startup when the plugin predates this (its {@code ContractFeature}).
+     */
+    default DriveLinkState linkState() {
+        return DriveLinkState.UP;
+    }
+
+    /**
+     * Registers {@code listener} for every change of {@link #linkState()} from now on, until the
+     * returned subscription is closed or the handle is. The current state is not replayed: register
+     * first, then read {@link #linkState()}, and a change in between is reported to the listener
+     * too.
+     * <p>
+     * A provider reports {@link DriveLinkState#DOWN} as soon as it knows the connection is gone,
+     * before any further request fails on it, and {@link DriveLinkState#UP} once it has reconnected
+     * by itself and verified the drive answers. Each change is reported once, in order, on a thread
+     * of the provider's that is never its I/O thread, so a listener may call this handle; it should
+     * return quickly, since the next change waits for it. What a listener throws is logged by the
+     * provider and does not reach the others.
+     * <p>
+     * A reconnect never re-energizes and never repeats a request that failed while the link was
+     * down, with one exception a provider may make and documents: a stop that failed with
+     * {@link DriveLinkDownException} may be held and sent as the first request of the new
+     * connection. Whatever ran before the loss - a run, a linked group, an armed
+     * {@link #enableLinkLossStop link-loss feed} - is not resumed, so the caller re-arms before it
+     * energizes again.
+     * <p>
+     * Added in contract 1.8.0 as a default method. The fallback registers nothing and never calls
+     * {@code listener}; see {@link #linkState()}.
+     *
+     * @throws NullPointerException if {@code listener} is null
+     */
+    default DriveLinkSubscription addLinkStateListener(Consumer<DriveLinkState> listener) {
+        Objects.requireNonNull(listener, "listener");
+        return () -> {
+        };
     }
 
     /**

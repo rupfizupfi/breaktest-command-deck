@@ -100,7 +100,7 @@ So: a `SimulatedBench` singleton both fakes share, ticking every ~5 ms.
 | `position` | `+= measuredRpm · direction · mmPerRev · dt / 60`, clamped at 0 (unloaded specimen) so a long release cannot bank negative travel |
 | `force` | the mounted specimen's measured curve at `position` ([specimen-profiles.md](specimen-profiles.md)), then Gaussian sensor noise — **added after the zero clamp**, or an unloaded specimen emits a bit-identical 0.0 every tick and trips the frozen detector |
 | sample model | `FRACTURE` (collapse at the specimen's drawn break force) or `UNBREAKABLE` (same curve, no break, for cyclic runs that must not end on their own) |
-| link watchdog | once armed (`enableLinkLossStop`, rounded up to 100 ms like P0314), no request from a live handle for the timeout applies the communication-error action — 2 and 5 drop `enabled`, 1 drops `started`. Drive-side: shared by every handle, kept across runs. A faulted handle feeds nothing, so `DRIVE_UNRESPONSIVE` starves it, and so does a transaction `DRIVE_TRANSACTION_WEDGED` holds |
+| link watchdog | once armed (`enableLinkLossStop`, rounded up to 100 ms like P0314), no request from a live handle for the timeout applies the communication-error action — 2 and 5 drop `enabled`, 1 drops `started`. Drive-side: shared by every handle, kept across runs. A faulted handle feeds nothing, so `DRIVE_UNRESPONSIVE` starves it, and so does a transaction `DRIVE_TRANSACTION_WEDGED` holds. It never fires while `DRIVE_REMOVED` holds the drive off the bus: the real CFW11 does not apply P0314 to USB (OQ-85) |
 | drive bus | every drive call is one transaction on its handle's I/O thread and takes `deck.simulated.transaction-latency-millis` (3 ms) before it reaches the plant. The handle is device-api's `GatedDrive`, so one transaction is in flight per handle and calls are dispatched by lane, a stop first, as a 1.5.0 driver does ([`device-api.md`](device-api.md#the-call-gate-150)) |
 
 `SimulatedLoadCellStream` emits the deck's own `Measurement(force, currentTimeMillis())`
@@ -179,7 +179,7 @@ Not built: record/replay of real bench sessions (the open half of OQ-62).
 | Result-root redirect | `command-deck/src/main/java/ch/rupfizupfi/deck/filesystem/SimulatedStorageLocationService.java` |
 | Per-run annunciation | `command-deck/src/main/java/ch/rupfizupfi/deck/testrunner/TestRunnerThread.java` |
 | Load-cell stream seam | `command-deck/src/main/java/ch/rupfizupfi/deck/device/loadcell/LoadCellDevice.java:46` |
-| Drive seam | `command-deck/src/main/java/ch/rupfizupfi/deck/device/frequencyinverter/FrequencyInverterDevice.java:45` |
+| Drive seam | `command-deck/src/main/java/ch/rupfizupfi/deck/device/frequencyinverter/FrequencyInverterDevice.java:55` |
 | Stop verification the fake must satisfy | `command-deck/src/main/java/ch/rupfizupfi/deck/testrunner/MotorSafetyController.java:687` |
 | Watchdog constants the fake must respect | `command-deck/src/main/java/ch/rupfizupfi/deck/testrunner/measure/MeasurementLoop.java` |
 | Closed loop the bench must close | `command-deck/src/main/java/ch/rupfizupfi/deck/testrunner/program/CyclicTurns.java` |

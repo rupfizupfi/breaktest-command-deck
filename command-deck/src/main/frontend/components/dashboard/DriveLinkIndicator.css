@@ -1,0 +1,37 @@
+/* Same box as .feed-warning (StaleValue.css), so the panel's notices read as one family. */
+.drive-link {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0.25rem 0;
+    padding: 0.35rem 0.6rem;
+    border-radius: 4px;
+    border: 1px solid #ccc;
+    font-size: 0.9em;
+}
+
+.drive-link__dot {
+    width: 0.6em;
+    height: 0.6em;
+    border-radius: 50%;
+    flex: none;
+    background-color: currentColor;
+}
+
+.drive-link--ok {
+    background-color: #eaf6ec;
+    border-color: #8cc79a;
+    color: #1e5e2b;
+}
+
+/* Red, unlike a stale feed: a lost link is a machine fault the drive does not stop for by itself. */
+.drive-link--lost {
+    background-color: #fdecea;
+    border-color: #e0908a;
+    color: #8a1f14;
+    font-weight: 600;
+}
+
+.drive-link--unknown {
+    color: #767676;
+}

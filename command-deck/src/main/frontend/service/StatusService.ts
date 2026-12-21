@@ -15,6 +15,7 @@ import {
     TestStateFrame,
     ConsumerRefCount,
 } from "Frontend/service/connectionState";
+import {DriveLinkFrame, parseDriveLinkFrame, shouldApplyDriveLink} from "Frontend/service/driveLink";
 
 export type {ConnectionState, FeedStatus, LiveStatus, TestStateFrame} from "Frontend/service/connectionState";
 export {DISCONNECTED_LIVE_STATUS, isIncident} from "Frontend/service/connectionState";
@@ -42,6 +43,7 @@ export default class StatusService {
     private updateLog: Observable<IMessage>;
     private frequencyInverterInfoTopic: Observable<IMessage>;
     private testStateTopic: Observable<IMessage>;
+    private driveLinkTopic: Observable<IMessage>;
     private readonly consumers = new ConsumerRefCount();
 
     // performance.now(), not Date.now(): monotonic, immune to system clock adjustments.
@@ -52,6 +54,7 @@ export default class StatusService {
     private freshnessTimer: ReturnType<typeof setInterval> | null = null;
     private readonly liveStatusSubject = new BehaviorSubject<LiveStatus>(DISCONNECTED_LIVE_STATUS);
     private readonly testStateSubject = new BehaviorSubject<TestStateFrame | null>(null);
+    private readonly driveLinkSubject = new BehaviorSubject<DriveLinkFrame | null>(null);
     private readonly connectionStateSubject = new BehaviorSubject<ConnectionState>(CONNECTION_SERVER_LOST);
 
     constructor() {
@@ -71,6 +74,9 @@ export default class StatusService {
 
         this.testStateTopic = this.rxStomp
             .watch({destination: "/topic/test-state"});
+
+        this.driveLinkTopic = this.rxStomp
+            .watch({destination: "/topic/frequency-inverter-link"});
 
         this.rxStomp.stompErrors$.subscribe((frame: IFrame) => {
             console.error('Broker reported error: ' + frame.headers['message']);
@@ -106,6 +112,28 @@ export default class StatusService {
 
     get currentTestState(): TestStateFrame | null {
         return this.testStateSubject.value;
+    }
+
+    /**
+     * The drive's USB link as the server last asserted it, null before it said anything. Kept across
+     * a socket drop like the test state: a lost socket is no evidence the drive came back.
+     */
+    get driveLink(): Observable<DriveLinkFrame | null> {
+        return this.driveLinkSubject.asObservable();
+    }
+
+    get currentDriveLink(): DriveLinkFrame | null {
+        return this.driveLinkSubject.value;
+    }
+
+    /**
+     * Records what the server says about the drive's link, fed by the topic and by a
+     * `DeviceInfoService.driveLink()` read. Ordering rules: {@link shouldApplyDriveLink}.
+     */
+    applyDriveLink(frame: DriveLinkFrame): void {
+        if (shouldApplyDriveLink(this.driveLinkSubject.value, frame)) {
+            this.driveLinkSubject.next(frame);
+        }
     }
 
     /** Socket, feed freshness and run incident collapsed into the one thing a view should render. */
@@ -147,6 +175,7 @@ export default class StatusService {
                 this.publishLiveStatus();
             }),
             this.testStateTopic.subscribe((message: IMessage) => this.ingestTestState(message)),
+            this.driveLinkTopic.subscribe((message: IMessage) => this.ingestDriveLink(message)),
         ];
 
         this.freshnessTimer = setInterval(() => this.publishLiveStatus(), FRESHNESS_TICK_MS);
@@ -172,6 +201,14 @@ export default class StatusService {
             this.applyTestState(parseTestStateFrame(message.body));
         } catch (error) {
             console.error('unreadable /topic/test-state frame', error);
+        }
+    }
+
+    private ingestDriveLink(message: IMessage) {
+        try {
+            this.applyDriveLink(parseDriveLinkFrame(message.body));
+        } catch (error) {
+            console.error('unreadable /topic/frequency-inverter-link frame', error);
         }
     }
 

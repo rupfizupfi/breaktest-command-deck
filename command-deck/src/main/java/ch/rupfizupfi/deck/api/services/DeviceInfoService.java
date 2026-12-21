@@ -1,6 +1,7 @@
 package ch.rupfizupfi.deck.api.services;
 
 import ch.rupfizupfi.deck.device.DeviceService;
+import ch.rupfizupfi.deck.device.frequencyinverter.DriveLinkStatus;
 import com.vaadin.hilla.BrowserCallable;
 import jakarta.annotation.security.PermitAll;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -51,6 +52,15 @@ public class DeviceInfoService {
         }
         holds.put(clientId, sessionId);
         return true;
+    }
+
+    /**
+     * The drive's USB link as last reported, seeding a browser before its first
+     * {@code /topic/frequency-inverter-link} frame. Independent of the holds: a run's handle reports
+     * too. Not synchronized, so a slow {@link #enable} never delays it.
+     */
+    public DriveLinkStatus driveLink() {
+        return deviceService.driveLinkStatus();
     }
 
     public synchronized boolean isEnabled() {

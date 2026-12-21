@@ -132,10 +132,22 @@ class PluginContractCheckTest {
     void aDrivePluginOlderThanGatingWarns() {
         boot("real", DriveBuiltAgainst140Config.class);
 
-        assertThat(warnings()).singleElement().satisfies(warning -> assertThat(warning)
+        assertThat(warnings()).hasSize(2).anySatisfy(warning -> assertThat(warning)
                 .contains("does not gate its own calls")
                 .contains("1.4.0")
                 .contains("Drive#gating()"));
+    }
+
+    /** A gated plugin from before 1.8.0 cannot report a lost USB link, and the deck says so. */
+    @Test
+    void aDrivePluginOlderThanTheLinkStateWarns() {
+        boot("real", DriveBuiltAgainst170Config.class);
+
+        assertThat(warnings()).singleElement().satisfies(warning -> assertThat(warning)
+                .contains("1.7.0")
+                .contains("Drive#linkState()")
+                .contains("a lost USB link is not reported")
+                .contains("does not stop by itself on a lost USB link"));
     }
 
     private List<String> warnings() {
@@ -247,6 +259,19 @@ class PluginContractCheckTest {
 
         @Bean
         DriveProvider gatelessDrive() {
+            return PluginContractCheckTest::noDrive;
+        }
+    }
+
+    /** Before Drive#linkState() (1.8.0): gated, but blind to a lost link. */
+    @Configuration(proxyBeanMethods = false)
+    static class DriveBuiltAgainst170Config {
+        DriveBuiltAgainst170Config() {
+            DeviceApi.verifyPluginBuiltAgainst("1.7.0");
+        }
+
+        @Bean
+        DriveProvider linkBlindDrive() {
             return PluginContractCheckTest::noDrive;
         }
     }

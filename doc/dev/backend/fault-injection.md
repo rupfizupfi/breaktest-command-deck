@@ -25,6 +25,7 @@ so a restart is always a clean bench.
 | `DRIVE_MOTOR_NEVER_SLOWS` | tier 1 not verified but drive answering | `coasting()`, "de-energized … could not confirm standstill … 533 rpm" |
 | `DRIVE_CLOSE_THROWS` | `closeDriveHandle()` best-effort path | "Failed to close CFW11 USB communication while invalidating the handle", then tier 2 still verifies |
 | `DRIVE_TRANSACTION_WEDGED` | one transaction hangs for `deck.simulated.wedge-millis` (3 s; at most a day, larger values clamp) before it reaches the drive, or until `SimulatedBench#endWedge()`: a call queued behind it fails with `DriveDeadlineException` if its lane deadline expires before the wedge ends (one whose deadline outlasts the wedge just waits), the drive's link-loss stop fires, and a `close()` of that handle gives up at 1500 ms, so tier 2 opens no fresh handle and tier 3 follows at once | "Could not finish closing the drive handle while invalidating it, its port is still held", then "tier 2 (FRESH_HANDLE) not attempted"; `RunScenarioTest` wedges a run's energize at the one-day maximum, `SimulatedLinkLossStopTest` shows a stop failing at its 1500 ms deadline after the watchdog already removed general enable |
+| `DRIVE_REMOVED` | the drive leaves the USB bus (device-api 1.8.0): every handle reports its link DOWN, every call and `open()` fail with `DriveLinkDownException`, and the plant's link watchdog stays quiet, as the CFW11's does over USB (OQ-85); clearing it is the drive back, each handle UP | the run ends `FAULT` "drive unreachable over USB … USE THE PHYSICAL E-STOP" at once, tier 1 fails fast, tier 2 retries its open until the drive is back and verifies there (`RunScenarioTest#aDriveLeavingTheBusMidRun…`); *not yet observed in a deck run* |
 
 **`DRIVE_MOTOR_NEVER_SLOWS` does not reach tier 3.** Escalation is gated on drive
 *responsiveness*, not the clock: a drive that takes the writes and answers the reads is not a
@@ -57,7 +58,8 @@ its 500 ms window and the 2 s flap lifetime are `SimulatedBench` constants.
 
 `DRIVE_TRANSACTION_WEDGED` is the only switch that reaches the gate's deadline path, and the
 proof that a bus stop is latency, not the guarantee: while the stop waits behind the hung
-transaction, the drive's own watchdog coasts the motor. It is one-shot — the transaction that
+transaction, the drive's own watchdog coasts the motor - the simulator's P0314, which the real
+CFW11 does not apply over USB (OQ-85). It is one-shot — the transaction that
 takes it disarms it — so the next transaction answers normally. The hang sits on the handle's I/O
 thread, where a hung native transfer would, so closing that handle waits for it at most 1500 ms:
 a shorter wedge ends inside the bound and `close()` returns with the stop queued behind it sent and

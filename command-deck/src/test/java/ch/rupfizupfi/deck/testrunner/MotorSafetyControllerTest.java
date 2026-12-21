@@ -9,6 +9,8 @@ import ch.rupfizupfi.deck.device.api.DriveCommunicationException;
 import ch.rupfizupfi.deck.device.api.DriveDeadlineException;
 import ch.rupfizupfi.deck.device.api.DriveGating;
 import ch.rupfizupfi.deck.device.api.DriveLane;
+import ch.rupfizupfi.deck.device.api.DriveLinkDownException;
+import ch.rupfizupfi.deck.device.api.DriveLinkState;
 import ch.rupfizupfi.deck.device.api.DriveProvider;
 import ch.rupfizupfi.deck.device.api.StaleStopEpochException;
 import ch.rupfizupfi.deck.device.frequencyinverter.DriveUnavailableException;
@@ -20,9 +22,11 @@ import ch.rupfizupfi.deck.device.simulated.SimulatedFaultSwitches;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -36,9 +40,11 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -733,8 +739,12 @@ class MotorSafetyControllerTest {
         assertThat(actionRan).isFalse();
     }
 
+    /**
+     * OQ-85 answered no on the bench (2026-10-19): the drive's link-loss stop does not supervise the
+     * USB link, so tier 3 must not offer it as a safety layer.
+     */
     @Test
-    void theTierThreeMessageNamesTheArmedTimeout() {
+    void theTierThreeMessageSaysTheDriveDoesNotStopItselfOnALostUsbLink() {
         controller.energize(d -> d.setGeneralEnable(true));
         handleOpen = false;
         when(driveProvider.open()).thenThrow(new RuntimeException("USB gone"));
@@ -743,9 +753,192 @@ class MotorSafetyControllerTest {
 
         assertThat(result.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
         assertThat(result.detail())
-                .contains("link-loss stop, armed at energize")
-                .contains("2000 ms")
-                .doesNotContain("does not write yet");
+                .contains("USE THE PHYSICAL E-STOP")
+                .contains("The drive does NOT stop by itself")
+                .contains("does not supervise the USB link")
+                .doesNotContain("Do not count on the drive stopping itself");
+    }
+
+    // ---- a lost USB link (contract 1.8.0) -------------------------------------------------------
+
+    /** A controller whose tier-2 open retry pauses are recorded, not slept. */
+    private MotorSafetyController retrying(List<Duration> pauses, Duration window) {
+        return new MotorSafetyController(deviceServiceFor(device), driveProvider, new DriveLinkProperties(), 300,
+                window, Duration.ofMillis(500), pauses::add);
+    }
+
+    /**
+     * Tier 1 over a handle whose link is down fails at once: no re-send loop into the dead link (the
+     * 2026-10-19 bench run made about 95), straight on to tier 2.
+     */
+    @Test
+    void aTierOneStopIntoADownLinkGoesStraightToTierTwoWithoutReSending() {
+        controller.energize(d -> {
+        });
+        doThrow(new DriveLinkDownException("device removed")).when(drive).stop();
+        Drive fresh = quietDrive();
+        when(driveProvider.open()).thenReturn(fresh);
+
+        SafeStopResult result = controller.safeStop("link down");
+
+        verify(drive).stop();
+        verify(drive, never()).getMotorSpeedValueAsRpm();
+        verify(drive, never()).setControlParameters(any(), any(), any(), any(), any());
+        verify(fresh).stop();
+        assertThat(result.tier()).isEqualTo(SafeStopResult.Tier.FRESH_HANDLE);
+        assertThat(result.verified()).isTrue();
+    }
+
+    /** Tier 2 retries an open that finds no drive on USB, then stops over the drive once it is back. */
+    @Test
+    void tierTwoRetriesAnOpenThatFindsNoDriveUntilItIsBack() {
+        List<Duration> pauses = new ArrayList<>();
+        var quick = retrying(pauses, Duration.ofSeconds(60));
+        quick.energize(d -> {
+        });
+        handleOpen = false;
+        Drive fresh = quietDrive();
+        when(driveProvider.open())
+                .thenThrow(new DriveLinkDownException("no drive"))
+                .thenThrow(new DriveLinkDownException("no drive"))
+                .thenReturn(fresh);
+
+        SafeStopResult result = quick.safeStop("drive dropped off the bus");
+
+        verify(driveProvider, times(3)).open();
+        assertThat(pauses).containsExactly(Duration.ofMillis(500), Duration.ofMillis(500));
+        verify(fresh).stop();
+        assertThat(result.tier()).isEqualTo(SafeStopResult.Tier.FRESH_HANDLE);
+        assertThat(result.verified()).isTrue();
+    }
+
+    /** Past its window tier 2 gives up on a missing drive, and tier 3 names the failed opens. */
+    @Test
+    void tierTwoGivesUpOnAMissingDriveAfterItsWindowAndEscalates() {
+        List<Duration> pauses = new ArrayList<>();
+        var quick = retrying(pauses, Duration.ZERO);
+        quick.energize(d -> {
+        });
+        handleOpen = false;
+        when(driveProvider.open()).thenThrow(new DriveLinkDownException("no drive"));
+
+        SafeStopResult result = quick.safeStop("drive gone for good");
+
+        verify(driveProvider, times(1)).open();
+        assertThat(pauses).isEmpty();
+        assertThat(result.tier()).isEqualTo(SafeStopResult.Tier.OPERATOR_ESCALATION);
+        assertThat(result.needsOperatorAttention()).isTrue();
+        assertThat(result.detail()).contains("no drive on USB after 1 open attempt(s)")
+                .contains("USE THE PHYSICAL E-STOP");
+    }
+
+    /** An operator Stop's interrupt does not cut the retry short; the flag is restored after it. */
+    @Test
+    void anInterruptDuringTheOpenRetryDoesNotCutItShortAndIsRestored() {
+        var quick = new MotorSafetyController(deviceServiceFor(device), driveProvider, new DriveLinkProperties(), 300,
+                Duration.ofSeconds(60), Duration.ofMillis(500), pause -> {
+                    throw new InterruptedException("operator stop");
+                });
+        quick.energize(d -> {
+        });
+        handleOpen = false;
+        Drive fresh = quietDrive();
+        when(driveProvider.open()).thenThrow(new DriveLinkDownException("no drive")).thenReturn(fresh);
+
+        try {
+            quick.safeStop("interrupted retry");
+
+            verify(driveProvider, times(2)).open();
+            verify(fresh).stop();
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    /** The device's side of a DOWN, as the real one keeps it: a stop owed until one is delivered. */
+    private void loseTheLink(Consumer<DriveLinkState> link) {
+        AtomicBoolean owed = new AtomicBoolean(true);
+        when(device.isLinkLossStopOwed()).thenAnswer(invocation -> owed.get());
+        doAnswer(invocation -> {
+            owed.set(false);
+            return null;
+        }).when(device).linkLossStopDelivered();
+        when(device.linkState()).thenReturn(DriveLinkState.DOWN);
+        link.accept(DriveLinkState.DOWN);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Consumer<DriveLinkState> linkListenerOf(FrequencyInverterDevice target) {
+        ArgumentCaptor<Consumer<DriveLinkState>> captor = ArgumentCaptor.forClass(Consumer.class);
+        verify(target, atLeastOnce()).addLinkStateListener(captor.capture());
+        return captor.getValue();
+    }
+
+    /**
+     * A DOWN latches like an operator Stop and owes a verified stop. The UP pays it on a thread of
+     * its own - the stop, then the read-back - and resumes nothing: the latch stays.
+     */
+    @Test
+    @Timeout(value = 15, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void aLostLinkLatchesAndTheLinksReturnSendsAVerifiedStopAndResumesNothing() {
+        Consumer<DriveLinkState> link = linkListenerOf(device);
+        controller.energize(d -> {
+        });
+        clearInvocations(drive);
+
+        loseTheLink(link);
+
+        assertThat(controller.isStopLatched()).isTrue();
+        assertThat(controller.withDriveUnlessLatched(d -> d.setDirection(true))).isFalse();
+        verify(drive, never()).stop();
+
+        when(device.linkState()).thenReturn(DriveLinkState.UP);
+        link.accept(DriveLinkState.UP);
+
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+            InOrder order = inOrder(drive);
+            order.verify(drive).stop();
+            order.verify(drive, atLeastOnce()).getControlParameters();
+            verify(device).linkLossStopDelivered();
+        });
+        verify(drive, never()).runLinked(anyLong(), any());
+        verify(drive, never()).setDirection(anyBoolean());
+        assertThat(controller.isStopLatched()).as("still latched: the run is not resumed").isTrue();
+    }
+
+    /** While the link is still down, the energize of a later run is refused before anything is sent. */
+    @Test
+    void anEnergizeWhileTheLinkIsDownIsRefusedBeforeAnythingIsSent() {
+        Consumer<DriveLinkState> link = linkListenerOf(device);
+        loseTheLink(link);
+        controller.clearStopLatch();
+
+        assertThatThrownBy(() -> controller.energize(d -> d.setGeneralEnable(true)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("USB link was lost");
+        verify(drive, never()).runLinked(anyLong(), any());
+        verify(drive, never()).stop();
+    }
+
+    /**
+     * The next run's energize pays a stop still owed - no UP reached the controller - before
+     * anything else, then re-arms the link-loss stop as every energize does.
+     */
+    @Test
+    void theNextEnergizePaysAnOwedStopFirstAndRearmsTheLinkLossStop() {
+        Consumer<DriveLinkState> link = linkListenerOf(device);
+        loseTheLink(link);
+        when(device.linkState()).thenReturn(DriveLinkState.UP);
+        controller.clearStopLatch();
+
+        controller.energize(d -> d.setGeneralEnable(true));
+
+        InOrder order = inOrder(drive);
+        order.verify(drive).stop();
+        order.verify(drive).getControlParameters();
+        order.verify(drive).enableLinkLossStop(any());
+        order.verify(drive).setGeneralEnable(true);
     }
 
     /**

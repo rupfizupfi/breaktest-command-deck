@@ -9,8 +9,16 @@ import ch.rupfizupfi.deck.filesystem.CSVStoreService;
 import ch.rupfizupfi.deck.rig.RigLimits;
 import ch.rupfizupfi.deck.testrunner.measure.ForceLimits;
 import ch.rupfizupfi.deck.testrunner.measure.RunEventSink;
+import ch.rupfizupfi.deck.device.api.DriveLinkState;
+import ch.rupfizupfi.deck.device.api.DriveLinkSubscription;
+import ch.rupfizupfi.deck.testrunner.run.RunEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -118,6 +126,45 @@ class RunDevicesTest {
 
         assertThat(devices.freshDataFlowing(2000, 250)).isFalse();
         verify(loadCell, never()).isDataFlowing(eq(250L));
+    }
+
+    /**
+     * The run watches the drive's link from its connect to its destroy: one DOWN, or a link already
+     * down at connect, is one {@link RunEvent.DriveLinkLost} to the run's sink, and destroy stops
+     * the watch.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aDownLinkDuringTheRunIsOneDriveLinkLostAndDestroyStopsTheWatch() {
+        List<RunEvent> events = new ArrayList<>();
+        devices.startMeasurement(new ForceLimits(100, -100, Double.POSITIVE_INFINITY), events::add);
+        DriveLinkSubscription watch = mock(DriveLinkSubscription.class);
+        ArgumentCaptor<Consumer<DriveLinkState>> listener = ArgumentCaptor.forClass(Consumer.class);
+        when(drive.addLinkStateListener(listener.capture())).thenReturn(watch);
+        when(drive.linkState()).thenReturn(DriveLinkState.UP);
+
+        devices.connectDrive();
+        assertThat(events).isEmpty();
+        listener.getValue().accept(DriveLinkState.DOWN);
+        listener.getValue().accept(DriveLinkState.UP);
+        listener.getValue().accept(DriveLinkState.DOWN);
+
+        assertThat(events).hasSize(1).first().isInstanceOf(RunEvent.DriveLinkLost.class);
+        devices.destroy();
+        verify(watch).close();
+    }
+
+    @Test
+    void aLinkAlreadyDownAtConnectIsReportedAtOnce() {
+        List<RunEvent> events = new ArrayList<>();
+        devices.startMeasurement(new ForceLimits(100, -100, Double.POSITIVE_INFINITY), events::add);
+        when(drive.addLinkStateListener(any())).thenReturn(mock(DriveLinkSubscription.class));
+        when(drive.linkState()).thenReturn(DriveLinkState.DOWN);
+
+        devices.connectDrive();
+
+        assertThat(events).singleElement().isInstanceOfSatisfying(RunEvent.DriveLinkLost.class,
+                lost -> assertThat(lost.detail()).contains("already down"));
     }
 
     @Test

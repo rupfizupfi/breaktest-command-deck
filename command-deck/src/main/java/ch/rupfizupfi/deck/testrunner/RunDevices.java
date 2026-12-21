@@ -3,14 +3,20 @@ package ch.rupfizupfi.deck.testrunner;
 import ch.rupfizupfi.deck.testrunner.measure.SensorReconnector;
 import ch.rupfizupfi.deck.testrunner.measure.MeasurementLoop;
 import ch.rupfizupfi.deck.device.DeviceService;
+import ch.rupfizupfi.deck.device.api.DriveLinkState;
+import ch.rupfizupfi.deck.device.api.DriveLinkSubscription;
+import ch.rupfizupfi.deck.device.frequencyinverter.FrequencyInverterDevice;
 import ch.rupfizupfi.deck.device.loadcell.LoadCellDevice;
 import ch.rupfizupfi.deck.filesystem.CSVStoreService;
 import ch.rupfizupfi.deck.rig.RigLimits;
 import ch.rupfizupfi.deck.testrunner.measure.ForceLimits;
 import ch.rupfizupfi.deck.testrunner.measure.RunEventSink;
 import ch.rupfizupfi.deck.testrunner.run.RunControl;
+import ch.rupfizupfi.deck.testrunner.run.RunEvent;
 import ch.rupfizupfi.deck.testrunner.run.RunLoop;
 import jakarta.annotation.Nullable;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * One run's devices as its {@link RunLoop} uses them: the {@link MeasurementLoop} and its
@@ -37,6 +43,11 @@ final class RunDevices implements RunLoop.Devices {
     /** Null until the measurement loop exists; a run without one holds and aborts but never resumes. */
     private volatile SensorReconnector reconnector;
     private boolean driveConnected = false;
+    /** The run's sink, handed over by {@link #startMeasurement}, which runs before the drive connects. */
+    private volatile RunEventSink sink;
+    /** The run's watch on the drive's link, null until the drive connected and after destroy. */
+    private volatile DriveLinkSubscription linkWatch;
+    private final AtomicBoolean linkLossReported = new AtomicBoolean();
 
     RunDevices(long testResultId, DeviceService deviceService, TestRunnerFactory factory,
                CSVStoreService.TestRunFiles runFiles, RecoveryGates gates, RigLimits rigLimits,
@@ -56,6 +67,7 @@ final class RunDevices implements RunLoop.Devices {
         MeasurementLoop cell = factory.createMeasurementLoop(limits, loadCell, runFiles, sink, gates,
                 rigLimits, gapRecorder);
         this.measurementLoop = cell;
+        this.sink = sink;
         cell.start();
         this.reconnector = factory.createReconnector(loadCell, cell, gates);
     }
@@ -87,10 +99,35 @@ final class RunDevices implements RunLoop.Devices {
         }
     }
 
+    /**
+     * Watches the drive's link for the run from here to {@link #destroy()}: a DOWN is a
+     * {@link RunEvent.DriveLinkLost} to the run's sink. Registered before the state is read, so a
+     * link already down at connect is reported too.
+     */
     @Override
     public void connectDrive() {
-        deviceService.getFrequencyInverter().connect();
+        FrequencyInverterDevice inverter = deviceService.getFrequencyInverter();
+        inverter.connect();
         driveConnected = true;
+        RunEventSink sink = this.sink;
+        if (sink == null) {
+            return;
+        }
+        linkWatch = inverter.addLinkStateListener(state -> {
+            if (state == DriveLinkState.DOWN) {
+                reportLinkLost(sink, "the driver reported the drive's USB link down");
+            }
+        });
+        if (inverter.linkState() == DriveLinkState.DOWN) {
+            reportLinkLost(sink, "the drive's USB link was already down when the run connected");
+        }
+    }
+
+    /** Once per run: a DOWN that comes back and goes again is still the one loss that ended it. */
+    private void reportLinkLost(RunEventSink sink, String detail) {
+        if (linkLossReported.compareAndSet(false, true)) {
+            sink.accept(new RunEvent.DriveLinkLost(detail));
+        }
     }
 
     @Override
@@ -168,6 +205,11 @@ final class RunDevices implements RunLoop.Devices {
 
     @Override
     public void destroy() {
+        DriveLinkSubscription watch = linkWatch;
+        linkWatch = null;
+        if (watch != null) {
+            watch.close();
+        }
         // Only balance a connect actually made, or the shared reference count goes negative.
         if (driveConnected) {
             driveConnected = false;

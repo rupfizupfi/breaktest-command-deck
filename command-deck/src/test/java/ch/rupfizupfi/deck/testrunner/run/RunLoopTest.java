@@ -18,6 +18,7 @@ import ch.rupfizupfi.deck.testrunner.program.TestProgram;
 import ch.rupfizupfi.deck.testrunner.program.TestPrograms;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.Abort;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.CeilingTripped;
+import ch.rupfizupfi.deck.testrunner.run.RunEvent.DriveLinkLost;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.LimitCrossed;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.OperatorStop;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.PersistenceFailed;
@@ -92,6 +93,7 @@ class RunLoopTest {
             Map.entry(CeilingTripped.class, new CeilingTripped(13_000f, 3000.0)),
             Map.entry(WatchdogFailed.class, new WatchdogFailed("load cell thread failed: boom")),
             Map.entry(PersistenceFailed.class, new PersistenceFailed("could not write the force CSV")),
+            Map.entry(DriveLinkLost.class, new DriveLinkLost("the driver reported the drive's USB link down")),
             Map.entry(SensorLost.class, new SensorLost(LOSS, 140f)),
             Map.entry(Recovered.class, new Recovered(RECOVERED)),
             Map.entry(ResumeAccepted.class, new ResumeAccepted("operator")),
@@ -580,6 +582,7 @@ class RunLoopTest {
                     case CeilingTripped c -> true;
                     case WatchdogFailed w -> true;
                     case PersistenceFailed p -> true;
+                    case DriveLinkLost d -> true;
                 };
                 RunLoop.Disposition expected = handled ? RunLoop.Disposition.HANDLED : RunLoop.Disposition.DROPPED;
                 assertThat(disposition).as("%s in %s", event.getClass().getSimpleName(), state).isEqualTo(expected);
@@ -1150,6 +1153,71 @@ class RunLoopTest {
     }
 
     /**
+     * The drive's USB link went DOWN while RUNNING: FAULT is committed on the emitting thread, naming
+     * the E-stop message, and the loop ends the run through its normal stop - the safe stop that
+     * escalates to the operator - and never holds or resumes.
+     */
+    @Test
+    void aLostDriveLinkWhileRunningEndsTheRunInFaultAndEscalatesThroughTheStop() {
+        RunLoop loop = startedLoop();
+        machine.transition(TestState.RUNNING, "setup complete");
+        safety.stopResult = new SafeStopResult(SafeStopResult.Tier.OPERATOR_ESCALATION, false, false, true,
+                null, "tier 3 (operator escalation): both software stop tiers failed");
+        DriveLinkLost loss = new DriveLinkLost("the driver reported the drive's USB link down");
+        loop.accept(loss);
+        // Committed on the emitting thread, before the loop has even looked at its queue.
+        assertThat(machine.current()).isEqualTo(TestState.FAULT);
+        loop.run();
+
+        assertThat(history()).containsExactly(TestState.STARTING, TestState.RUNNING, TestState.FAULT);
+        assertThat(machine.history().getLast().reason())
+                .isEqualTo(loss.reason())
+                .contains("drive unreachable over USB")
+                .contains("does NOT stop by itself on a lost USB link")
+                .contains("USE THE PHYSICAL E-STOP");
+        assertThat(program.finishedWith).isEqualTo(FinishCause.FAULT);
+        assertThat(calls).containsSubsequence("log " + loss.reason(), "log abort: " + loss.reason(),
+                "stop test cleanup", "log WARNING: motor stop could not be confirmed (tier 3 (operator"
+                        + " escalation): both software stop tiers failed) - use the physical E-stop",
+                "onFinished FAULT", "stop test cleanup", "destroy", "terminal");
+        assertThat(count("energize")).isEqualTo(1);
+        assertThat(count("startRecovery")).isZero();
+    }
+
+    /** During a sensor-loss hold a lost drive link ends the run too: a hold cannot resume without a drive. */
+    @Test
+    void aLostDriveLinkDuringAHoldEndsTheRunAndNothingIsResumed() throws InterruptedException {
+        RunLoop loop = startedLoop();
+        Thread thread = runOnItsOwnThread(loop);
+        lose(loop, VERIFIED);
+        awaitCount(TestState.SAFE_HOLD, 1);
+
+        loop.accept(new DriveLinkLost("link down"));
+        join(thread);
+
+        assertThat(machine.current()).isEqualTo(TestState.FAULT);
+        assertThat(resume(loop)).isFalse();
+        assertThat(count("energize")).isEqualTo(1);
+    }
+
+    /** A link lost while the startup still ran: the startup throws, the loss still names the FAULT. */
+    @Test
+    void aLinkLostDuringTheStartupStillNamesTheFault() {
+        DriveLinkLost loss = new DriveLinkLost("the drive's USB link was already down when the run connected");
+        RunLoop loop = loop(l -> {
+            l.attach(program, devices);
+            l.accept(loss);
+            throw new IllegalStateException("energize failed: link down");
+        });
+        loop.run();
+
+        assertThat(history()).containsExactly(TestState.STARTING, TestState.FAULT);
+        assertThat(machine.history().getLast().reason()).isEqualTo(loss.reason());
+        assertThat(calls).containsSubsequence("log " + loss.reason(), "log abort: " + loss.reason(),
+                "log error: IllegalStateException, energize failed: link down");
+    }
+
+    /**
      * A trip during STARTING: its stop latched the energize out, so the startup throws. The trip
      * still names the FAULT, and its run-log lines come ahead of the error's.
      */
@@ -1275,7 +1343,8 @@ class RunLoopTest {
     // ---- once per run ----------------------------------------------------------------------
 
     enum Ending {
-        FINISH_VERDICT, OPERATOR_STOP, ABORT, CEILING, WATCHDOG, PERSISTENCE, STARTUP_THROW, PROGRAM_THROW, INTERRUPT
+        FINISH_VERDICT, OPERATOR_STOP, ABORT, CEILING, WATCHDOG, PERSISTENCE, DRIVE_LINK_LOST, STARTUP_THROW,
+        PROGRAM_THROW, INTERRUPT
     }
 
     @ParameterizedTest
@@ -1302,6 +1371,7 @@ class RunLoopTest {
             case CEILING -> loop.accept(new CeilingTripped(13_000f, 3000.0));
             case WATCHDOG -> loop.accept(new WatchdogFailed("load cell thread failed: boom"));
             case PERSISTENCE -> loop.accept(new PersistenceFailed("could not write the force CSV"));
+            case DRIVE_LINK_LOST -> loop.accept(new DriveLinkLost("link down"));
             default -> {
             }
         }

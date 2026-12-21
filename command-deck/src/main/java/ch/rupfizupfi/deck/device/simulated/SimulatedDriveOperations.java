@@ -2,6 +2,7 @@ package ch.rupfizupfi.deck.device.simulated;
 
 import ch.rupfizupfi.deck.device.api.ControlSource;
 import ch.rupfizupfi.deck.device.api.DriveCommunicationException;
+import ch.rupfizupfi.deck.device.api.DriveLinkDownException;
 import ch.rupfizupfi.deck.device.api.support.DriveOperations;
 
 import java.time.Duration;
@@ -48,6 +49,10 @@ final class SimulatedDriveOperations implements DriveOperations {
     private SimulatedBench transact() {
         if (closed) {
             throw new IllegalStateException("simulated drive handle is closed");
+        }
+        if (faults.driveRemoved()) {
+            // Refused before it reaches the drive, a stop included; this simulator holds none back.
+            throw new DriveLinkDownException("simulated drive is not on USB (injected fault)");
         }
         keepAlive.transactionStarted();
         try {

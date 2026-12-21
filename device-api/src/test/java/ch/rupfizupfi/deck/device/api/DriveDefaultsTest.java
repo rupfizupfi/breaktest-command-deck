@@ -120,6 +120,28 @@ class DriveDefaultsTest {
         assertThat(DriveCommunicationException.class.isAssignableFrom(StaleStopEpochException.class)).isFalse();
     }
 
+    /** 1.8.0: a caller that handles every comms failure alike also handles a link that is gone. */
+    @Test
+    void aDownLinkIsACommsFailure() {
+        assertThat(DriveCommunicationException.class).isAssignableFrom(DriveLinkDownException.class);
+    }
+
+    /** 1.8.0: an older plugin cannot report a lost link; it answers UP and never notifies. */
+    @Test
+    void anOlderPluginAnswersLinkUpAndAcceptsAListenerItNeverCalls() {
+        var drive = new Recording14Drive();
+        List<DriveLinkState> seen = new ArrayList<>();
+
+        DriveLinkSubscription subscription = drive.addLinkStateListener(seen::add);
+        subscription.close();
+        subscription.close();
+
+        assertThat(drive.linkState()).isEqualTo(DriveLinkState.UP);
+        assertThat(seen).isEmpty();
+        assertThat(drive.calls).as("no drive call behind either default").isEmpty();
+        assertThatThrownBy(() -> drive.addLinkStateListener(null)).isInstanceOf(NullPointerException.class);
+    }
+
     /** Implements exactly the methods a 1.4.0 provider had to. */
     private static final class Recording14Drive implements Drive {
 

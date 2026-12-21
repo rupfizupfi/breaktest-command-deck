@@ -69,6 +69,27 @@ public sealed interface RunEvent {
     record SensorLost(String reason, float lastKnownForce) implements RunEvent {
     }
 
+    /**
+     * The drive's link went DOWN (contract 1.8.0): its USB transport is gone, so no command - a
+     * stop included - can reach it until the driver reconnects, and the drive does not stop by
+     * itself on a lost USB link (OQ-85). Unlike {@link SensorLost} nothing was de-energized first,
+     * because nothing can be. {@link RunLoop#accept} commits {@code FAULT} on the emitting thread;
+     * the loop then ends the run through its normal stop, whose safe stop escalates to the operator.
+     * Never a hold: a run is not resumed on a drive that came back.
+     *
+     * @param detail what the driver or the device reported, for the log
+     */
+    record DriveLinkLost(String detail) implements RunEvent {
+        /** The operator-facing core of the FAULT reason and the run log. */
+        public static final String OPERATOR_MESSAGE = "drive unreachable over USB - the drive does NOT stop"
+                + " by itself on a lost USB link - USE THE PHYSICAL E-STOP";
+
+        /** The FAULT reason and run-log line. */
+        public String reason() {
+            return OPERATOR_MESSAGE + " (" + detail + ")";
+        }
+    }
+
     /** The reconnector's verdict on one hold, from its worker thread. */
     record Recovered(SensorReconnector.Outcome outcome) implements RunEvent {
     }

@@ -51,7 +51,14 @@ public enum SimulatedFault {
      * one transaction hangs before it reaches the drive, starving the watchdog. One-shot: the
      * transaction that takes it disarms it.
      */
-    DRIVE_TRANSACTION_WEDGED("the next drive transaction hangs for deck.simulated.wedge-millis");
+    DRIVE_TRANSACTION_WEDGED("the next drive transaction hangs for deck.simulated.wedge-millis"),
+
+    /**
+     * → every handle's link DOWN and the run ended with an E-stop escalation; clearing it is the
+     * drive back on USB, its link UP and a verified stop. Like the CFW11 over USB, the drive's own
+     * link-loss stop does not fire meanwhile, so the motor runs on.
+     */
+    DRIVE_REMOVED("the drive leaves the USB bus: links go DOWN, opens fail, the motor runs on");
 
     private final String description;
 

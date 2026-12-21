@@ -27,7 +27,13 @@ enum ContractFeature {
     DRIVER_GATING(DriveProvider.class, 1, 5, "Drive#gating()",
             "the driver does not gate its own calls (CALLER_SERIALIZES) and the deck no longer "
                     + "serializes them, so the deck refuses to energize through this plugin: it can stop "
-                    + "and de-energize the drive, but never run a test");
+                    + "and de-energize the drive, but never run a test"),
+
+    DRIVE_LINK_STATE(DriveProvider.class, 1, 8, "Drive#linkState()",
+            "a lost USB link is not reported: the fallback always answers UP, so a run goes on until a "
+                    + "call fails instead of ending at once, tier 2 does not retry its open, and no "
+                    + "verified stop follows the drive's return - and the drive does not stop by itself "
+                    + "on a lost USB link");
 
     private final Class<?> providerType;
     private final int major;

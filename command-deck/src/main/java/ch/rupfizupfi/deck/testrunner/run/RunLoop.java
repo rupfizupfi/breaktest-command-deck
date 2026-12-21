@@ -16,6 +16,7 @@ import ch.rupfizupfi.deck.testrunner.program.ResumePolicy;
 import ch.rupfizupfi.deck.testrunner.program.TestProgram;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.Abort;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.CeilingTripped;
+import ch.rupfizupfi.deck.testrunner.run.RunEvent.DriveLinkLost;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.LimitCrossed;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.OperatorStop;
 import ch.rupfizupfi.deck.testrunner.run.RunEvent.PersistenceFailed;
@@ -269,6 +270,8 @@ public final class RunLoop implements RunEventSink, RunControl, Runnable {
         switch (event) {
             case CeilingTripped c -> machine.transition(TestState.FAULT, c.detail());
             case WatchdogFailed w -> machine.transition(TestState.FAULT, w.detail());
+            // At once, so an energize or resume in flight on the loop sees its run end (I11).
+            case DriveLinkLost d -> machine.transition(TestState.FAULT, d.reason());
             // From RUNNING, or from RESUMING on a flapping link; refused in any other state.
             case SensorLost l -> machine.transition(TestState.SENSOR_LOST, l.reason());
             default -> {
@@ -315,6 +318,7 @@ public final class RunLoop implements RunEventSink, RunControl, Runnable {
             case CeilingTripped c -> true;
             case WatchdogFailed w -> true;
             case PersistenceFailed p -> true;
+            case DriveLinkLost d -> true;
             // SAFE_HOLD: lost again while the recovery gate was scoring the reconnected stream.
             case SensorLost l -> state == TestState.SENSOR_LOST || state == TestState.SAFE_HOLD;
             case Recovered r -> state == TestState.SAFE_HOLD;
@@ -437,6 +441,7 @@ public final class RunLoop implements RunEventSink, RunControl, Runnable {
             case CeilingTripped c -> fault(c.detail());
             case WatchdogFailed w -> fault(w.detail());
             case PersistenceFailed p -> persistenceFailed(p.detail());
+            case DriveLinkLost d -> driveLinkLost(d);
             case SensorLost l -> enterHold(l, state);
             case Recovered r -> recordRecovery(r.outcome());
             case ResumeAccepted r -> resume(r.actor());
@@ -464,6 +469,17 @@ public final class RunLoop implements RunEventSink, RunControl, Runnable {
         fault(detail);
     }
 
+    /**
+     * The drive's USB link is gone. {@link #accept} committed the FAULT; the finish's stop then runs
+     * the safe stop, which cannot reach the drive over the dead handle, retries a fresh one and
+     * escalates to the operator. Nothing here waits for the link: the run is over either way.
+     */
+    private void driveLinkLost(DriveLinkLost loss) {
+        logger.error("Run ended: {}", loss.reason());
+        recordFault(loss.reason());
+        finish(FinishCause.FAULT);
+    }
+
     /** The detector's trip, in the run log; {@link #accept} already committed the FAULT. */
     private void recordFault(String detail) {
         runLog.accept(detail);
@@ -489,6 +505,10 @@ public final class RunLoop implements RunEventSink, RunControl, Runnable {
                 case WatchdogFailed w -> {
                     it.remove();
                     recordFault(w.detail());
+                }
+                case DriveLinkLost d -> {
+                    it.remove();
+                    recordFault(d.reason());
                 }
                 case PersistenceFailed p -> {
                     it.remove();
@@ -852,7 +872,8 @@ public final class RunLoop implements RunEventSink, RunControl, Runnable {
             runLog.accept("motor de-energized, coasting down at " + result.motorSpeedRpm() + " rpm");
         } else if (result.needsOperatorAttention()) {
             // Only for a motor this run energized, so a failed startup check raises no E-stop alert.
-            // Never a verified claim: past tier 1 the drive may run on until its own link-loss stop.
+            // Never a verified claim: past tier 1 the drive may run on, and over USB nothing on the
+            // drive stops it by itself (OQ-85).
             runLog.accept("WARNING: motor stop could not be confirmed (" + result.detail()
                     + ") - use the physical E-stop");
         }
