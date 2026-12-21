@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Favicon: simplified mark (no necking, wider gap) for 16 and 32 px. -->
+  <style>
+    :root { --mark: #D64F04; }
+    @media (prefers-color-scheme: dark) { :root { --mark: #F26A1C; } }
+  </style>
+  <g fill="var(--mark, #EB5905)"><path d="M2 12H12L17 23H28L33 32L28 41H17L12 52H2Z"/><path d="M35 23H47L52 12H62V52H52L47 41H35L40 32Z"/></g>
+</svg>
