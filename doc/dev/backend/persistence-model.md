@@ -24,7 +24,6 @@ scan root ([`spring-boot-setup.md`](../modules/spring-boot-setup.md)).
   - [Schema and seed data](#schema-and-seed-data)
 - [Where to look in the code](#where-to-look-in-the-code)
 - [`TestParameter.type` is an enum](#testparametertype-is-an-enum)
-- [Known limits](#known-limits)
 
 ## Diagram
 
@@ -43,7 +42,8 @@ erDiagram
     SAMPLE   }o--o{ MATERIAL      : "sample_material (M:N)"
     SAMPLE         ||--o{ TEST_RESULT : "tested by (required)"
     TEST_PARAMETER ||--o{ TEST_RESULT : "uses (required)"
-    TEST_RESULT    ||--o{ FILE_METADATA : "files (cascade=ALL, orphanRemoval)"
+    TEST_RESULT    ||--o{ FILE_METADATA : "files (cascade=PERSIST+REMOVE, orphanRemoval)"
+    USER           ||--o{ FILE_METADATA : "uploaded (nullable)"
 ```
 
 Source: [`doc/diagrams/src/er-diagram.mmd`](../../diagrams/src/er-diagram.mmd).
@@ -90,12 +90,18 @@ Customer -> Project -> Sample -> TestResult <- TestParameter
   ramp times, cycle count.
 * **`TestResult`** (`TestResult.java:15`) — the actual test run. Joins one
   `Sample` and one `TestParameter`, owns a `List<FileMetadata>` with
-  `cascade=ALL` + `orphanRemoval=true` (deleting a `TestResult` deletes its
+  `cascade={PERSIST, REMOVE}` + `orphanRemoval=true` (deleting a `TestResult` deletes its
   `FileMetadata` rows, not the files on disk, which belong to
   `CSVStoreService` / `StorageLocationService`, see
-  [`hardware-integration.md`](hardware-integration.md)).
+  [`hardware-integration.md`](hardware-integration.md)). No `MERGE`: a saved
+  result never writes its files, whose `testResult` and `owner` a browser
+  payload lacks (`@JsonIgnore`); they change only through `FileMetadataService`.
 * **`FileMetadata`** (`FileMetadata.java:9`) — file pointer; the bytes live on
-  the host filesystem, only `fileName` + `filePath` (relative) are persisted.
+  the host filesystem, only `fileName` + `filePath` (relative) are persisted,
+  with the uploading `owner` (since `V6__file_metadata_owner`; older rows took
+  their result's owner). Deliberately no `DataWithOwner`: an attached file
+  follows its result, and a null owner means ADMIN-only rather than shared
+  ([`security-and-tenancy.md`](security-and-tenancy.md#known-limits)).
 * **`User`** (`User.java:11`) — username + bcrypt hashed password + `Set<Role>`
   via `@ElementCollection` (table `user_roles`, role values stored as
   enum strings). The `application_user` table name is forced because `user`
@@ -217,7 +223,3 @@ A **null** type is still storable — `TestParameterService#save` holds every
 typed parameter to the [rig limits](#rig-limits) and stores an untyped one
 as it is — and is refused at run start; see
 [`test-execution-engine.md`](test-execution-engine.md#unrunnable-parameter-types).
-
-## Known limits
-
-- `application_user.profile_picture` is mapped by nothing, but databases that `ddl-auto` built still carry the column; removing it is a migration (OQ-34).

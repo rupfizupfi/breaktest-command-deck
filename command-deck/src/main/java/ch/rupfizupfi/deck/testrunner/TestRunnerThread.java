@@ -6,6 +6,7 @@ import ch.rupfizupfi.deck.data.TestResult;
 import ch.rupfizupfi.deck.data.TestType;
 import ch.rupfizupfi.deck.device.HardwareModeInfo;
 import ch.rupfizupfi.deck.filesystem.CSVStoreService;
+import ch.rupfizupfi.deck.messaging.StompTopicAudience;
 import ch.rupfizupfi.deck.device.api.Drive;
 import ch.rupfizupfi.deck.rig.RigLimits;
 import ch.rupfizupfi.deck.testrunner.program.TestProgram;
@@ -54,12 +55,23 @@ public class TestRunnerThread {
     /** {@link #BOOT_DE_ENERGIZE_WAIT_MS}, shortened by tests. */
     long bootDeEnergizeWaitMs = BOOT_DE_ENERGIZE_WAIT_MS;
 
+    /** The run view's force chart; its first batch must not go out before the view subscribed. */
+    static final String FORCE_FEED = "/topic/load-cell";
+    /**
+     * How long a run's start waits for a subscriber to {@link #FORCE_FEED} (OQ-23). Above a cold
+     * tab's connect and subscribe, below what an operator would read as a hung Start.
+     */
+    static final long LIVE_VIEW_WAIT_MS = 2000;
+    /** {@link #LIVE_VIEW_WAIT_MS}, changed by tests. */
+    long liveViewWaitMs = LIVE_VIEW_WAIT_MS;
+
     /** {@link #stopThread()} is told no operator; the Stop transition records none either. */
     private static final String OPERATOR_STOP_ACTOR = "operator";
 
     private final TestRunnerFactory testRunnerFactory;
     private final MotorSafetyController motorSafetyController;
     private final HardwareModeInfo hardwareModeInfo;
+    private final StompTopicAudience audience;
     private volatile boolean running = false;
     private volatile TestResult testResult;
     /** The run's devices, null outside a run; the snapshot reads the measurement loop through it. */
@@ -86,10 +98,11 @@ public class TestRunnerThread {
     private volatile long lastSequence;
 
     public TestRunnerThread(TestRunnerFactory testRunnerFactory, MotorSafetyController motorSafetyController,
-                            HardwareModeInfo hardwareModeInfo) {
+                            HardwareModeInfo hardwareModeInfo, StompTopicAudience audience) {
         this.testRunnerFactory = testRunnerFactory;
         this.motorSafetyController = motorSafetyController;
         this.hardwareModeInfo = hardwareModeInfo;
+        this.audience = audience;
     }
 
     /** A failure falls back to whatever specimen is mounted; it never fails the run. */
@@ -113,15 +126,15 @@ public class TestRunnerThread {
     }
 
     /**
-     * The STARTING entry action up to the program, on the loop thread: the run gate, the program
-     * from the registry, the bench and the startup checks. The loop then runs the start sequence
-     * every type shares, energize included (OQ-64 step 7).
+     * The STARTING entry action up to the program, on the loop thread: the live-view wait, the run
+     * gate, the program from the registry, the bench and the startup checks. The loop then runs the
+     * start sequence every type shares, energize included (OQ-64 step 7).
      *
      * @param log read once at the start: stopThread() nulls the field from the operator's thread
      */
     private void start(RunLoop runLoop, TestLogger log) throws Exception {
-        // Sleep for 50ms to allow the client to set up the websocket connection
-        Thread.sleep(50);
+        awaitLiveView(log);
+        announceHardwareMode(log);
         log.log("init test " + typeName());
         // Before any device is touched: a parameter the bench cannot honour ends here as a FAULT.
         // Snapshotted once, like the gates: an admin editing the rig limits mid-run moves nothing.
@@ -190,7 +203,6 @@ public class TestRunnerThread {
             this.lastSequence = 0;
             this.testLogger = testRunnerFactory.createLogger(testResult);
             this.testLogger.begin();
-            announceHardwareMode();
 
             long testResultId = testResult.getId();
             this.gates = testRunnerFactory.recoveryProperties().snapshot();
@@ -256,18 +268,30 @@ public class TestRunnerThread {
     }
 
     /**
-     * Names the hardware mode on every run, in the server log and the operator's test log. Not
-     * configurable, so a simulated trace can never be mistaken for a real one.
+     * Holds the start until the run view is subscribed to the force feed, so its first batch is not
+     * broadcast to nobody (OQ-23). Any session counts: a second deck tab satisfies it too. Bounded,
+     * so a start with no browser still runs; interruptible, so a Stop is never delayed by it.
      */
-    private void announceHardwareMode() {
+    private void awaitLiveView(TestLogger log) throws InterruptedException {
+        if (!audience.awaitSubscriber(FORCE_FEED, liveViewWaitMs)) {
+            log.log("no live view subscribed to the force feed within " + liveViewWaitMs + " ms, starting anyway");
+        }
+    }
+
+    /**
+     * Names the hardware mode on every run that gets past the live-view wait, in the server log and
+     * the operator's test log. Not configurable, so a simulated trace can never be mistaken for a real
+     * one; after the wait, so the operator's log pane is subscribed to see it.
+     */
+    private void announceHardwareMode(TestLogger log) {
         if (hardwareModeInfo.isSimulated()) {
             String warning = "SIMULATED HARDWARE - no load cell, no drive. This run measures nothing;"
                     + " its force trace is generated by a plant model and is not material data.";
             logger.warn(warning);
-            testLogger.log(warning);
+            log.log(warning);
         } else {
             logger.info("hardware mode: {}", hardwareModeInfo.modeName());
-            testLogger.log("hardware mode: " + hardwareModeInfo.modeName());
+            log.log("hardware mode: " + hardwareModeInfo.modeName());
         }
     }
 

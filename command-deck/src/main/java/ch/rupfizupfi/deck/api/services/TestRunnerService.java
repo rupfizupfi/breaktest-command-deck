@@ -11,6 +11,8 @@ import com.vaadin.hilla.BrowserCallable;
 import jakarta.annotation.Nullable;
 import jakarta.annotation.security.PermitAll;
 
+import java.util.List;
+
 /**
  * The browser's run controls: start, stop, the incident snapshot, and the two recovery commands.
  * <p>
@@ -32,18 +34,14 @@ public class TestRunnerService {
     }
 
     /**
-     * Starts a run of a result the caller owns. A result that has run before is refused: starting it
-     * again would overwrite its force trace, and a late call from a view that only meant to watch a
-     * run must never re-energize the motor for a specimen that is already broken.
+     * Starts a run of a result the caller owns. A result may run any number of times: each run writes
+     * its own millisecond-stamped files, and {@code runStatus} reports the latest one. A watching view
+     * never calls this (see {@code startOnMount} in {@code LiveTestResult.tsx}).
      */
     public void start(Long testId) {
         // Owner-scoped: an unscoped findById let any user run the rig against another tenant's result.
         TestResult testResult = testResultService.get(testId)
                 .orElseThrow(() -> new IllegalArgumentException("Test result " + testId + " not found"));
-        if (testResult.runStatus != null && !testRunnerThread.isActiveRun(testId)) {
-            throw new IllegalStateException("Test result " + testId + " has already run (" + testResult.runStatus
-                    + "); copy it to run the parameters again");
-        }
         testRunnerThread.startThread(testResult);
     }
 
@@ -56,7 +54,28 @@ public class TestRunnerService {
         if (!testRunnerThread.isRunning() || snapshot == null) {
             return StatusResponse.idle();
         }
-        return new StatusResponse(testRunnerThread.getTestResult(), snapshot);
+        return new StatusResponse(withoutLazyAssociations(testRunnerThread.getTestResult()), snapshot);
+    }
+
+    /**
+     * {@code start()} loaded the result in an earlier request whose session has closed, so its lazy
+     * {@code owner} and {@code files} can no longer serialise; the copy leaves both out. Another
+     * tenant watching the run sees neither.
+     */
+    private static @Nullable TestResult withoutLazyAssociations(@Nullable TestResult running) {
+        if (running == null) {
+            return null;
+        }
+        TestResult copy = new TestResult();
+        copy.setId(running.getId());
+        copy.sample = running.sample;
+        copy.testParameter = running.testParameter;
+        copy.description = running.description;
+        copy.resultText = running.resultText;
+        copy.runStatus = running.runStatus;
+        copy.interruptionLog = running.interruptionLog;
+        copy.files = List.of();
+        return copy;
     }
 
     /** The safety Stop: ends whatever runs on the bench, whichever view it was pressed in. */

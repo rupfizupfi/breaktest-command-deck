@@ -56,6 +56,12 @@ public class TestResult extends AbstractEntity implements DataWithOwner {
         return false;
     }
 
-    @OneToMany(mappedBy = "testResult", cascade = CascadeType.ALL, orphanRemoval = true)
+    /**
+     * No {@code MERGE} cascade: a browser payload's files lack the {@code @JsonIgnore}d
+     * {@code testResult} and {@code owner}, so merging them would detach every file on save and let
+     * the form rewrite any file's server-owned fields by id. A file changes only through
+     * {@code FileMetadataService}; see {@code TestResultRoundTripTest}.
+     */
+    @OneToMany(mappedBy = "testResult", cascade = {CascadeType.PERSIST, CascadeType.REMOVE}, orphanRemoval = true)
     public List<FileMetadata> files;
 }

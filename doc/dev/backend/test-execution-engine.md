@@ -43,7 +43,7 @@ sequenceDiagram
     Hilla->>TRT: startThread(testResult)
     TRT->>TRF: createLogger(testResult)
     TRT->>Loop: new RunLoop, run() on its own Thread
-    Loop->>Loop: STARTING entry: sleep(50)<br/>wait for client subscription
+    Loop->>Loop: STARTING entry: wait at most 2 s<br/>for a /topic/load-cell subscriber
     Loop->>TRF: createProgram(testResult)
     TRF->>Test: TestProgramRegistry, by TestType
     Loop->>Loop: startup checks
@@ -75,8 +75,9 @@ sequenceDiagram
 is `@BrowserCallable @PermitAll`. It owns *one* `TestRunnerThread` (created
 once via `TestRunnerFactory.createTestRunnerThread()` in the constructor).
 `start(Long testId)` looks up the `TestResult` row and hands it to the
-thread; `status()` returns whether the thread is running plus the active
-`TestResult` (or `null`); `stop()` asks the thread to wind down; `resume()`
+thread; `status()` returns whether it runs plus a copy of the active
+`TestResult` (or `null`) minus the lazy `owner` and `files`, whose session
+closed with `start()` (`TestRunnerServiceTest`); `stop()` winds it down; `resume()`
 re-arms the watchdog and re-energizes the drive after a sensor loss, and
 `abort()` ends a paused run — both return a refusal reason when refused.
 
@@ -113,9 +114,9 @@ is **not** a `Thread`; it owns one.
    `Thread` named `TestRunnerThread`. Every failure on that path releases the
    run scope and throws, so a start that began no run reaches the operator as
    an error rather than as a silent success.
-2. The thread sleeps 50 ms so the React client can subscribe to `/topic/logs`
-   before the first lines. This is a race, not a guarantee (OQ-23, see
-   [`dev/frontend/state-and-realtime.md`](../frontend/state-and-realtime.md)).
+2. The thread waits up to 2 s for a `/topic/load-cell` subscriber (`StompTopicAudience`), then
+   writes the hardware-mode line; no subscriber is logged, not fatal (OQ-23,
+   [`state-and-realtime.md`](../frontend/state-and-realtime.md#why-the-par-block-matters)).
 3. The thread runs the run's `RunLoop` ([below](#runloop--events-and-entry-actions)).
    Its STARTING entry action gates the parameter — a parameter with no type
    faults first, see [below](#unrunnable-parameter-types) — takes the program

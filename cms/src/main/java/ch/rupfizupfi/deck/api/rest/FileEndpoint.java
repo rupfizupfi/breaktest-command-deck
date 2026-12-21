@@ -2,6 +2,7 @@ package ch.rupfizupfi.deck.api.rest;
 
 import ch.rupfizupfi.deck.api.services.FileMetadataService;
 import ch.rupfizupfi.deck.data.FileMetadata;
+import ch.rupfizupfi.deck.security.AuthenticatedUser;
 import ch.rupfizupfi.deck.service.FileService;
 import com.vaadin.flow.server.auth.AnonymousAllowed;
 import org.slf4j.Logger;
@@ -27,10 +28,14 @@ public class FileEndpoint {
     @Autowired
     private FileMetadataService fileMetadataService;
 
+    @Autowired
+    private AuthenticatedUser authenticatedUser;
+
     @PostMapping("/upload")
     public ResponseEntity<FileMetadata> uploadFile(@RequestParam("file") MultipartFile file) throws IOException {
         logger.info("Received request to upload a single file: {}", file.getOriginalFilename());
-        FileMetadata fileMetadata = fileService.saveFile(file);
+        var uploader = authenticatedUser.get().orElseThrow(() -> new SecurityException("User not authenticated"));
+        FileMetadata fileMetadata = fileService.saveFile(file, uploader);
         logger.info("Successfully uploaded file: {}", fileMetadata.getFileName());
         return ResponseEntity.ok(fileMetadata);
     }

@@ -2,6 +2,7 @@ package ch.rupfizupfi.deck.service;
 
 import ch.rupfizupfi.deck.data.FileMetadata;
 import ch.rupfizupfi.deck.data.FileMetadataRepository;
+import ch.rupfizupfi.deck.data.User;
 import ch.rupfizupfi.deck.filesystem.StorageLocationService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,6 +35,8 @@ import static org.mockito.Mockito.when;
  */
 class FileServiceTest {
 
+    private static final User UPLOADER = new User();
+
     @TempDir
     Path tempRoot;
 
@@ -57,17 +60,21 @@ class FileServiceTest {
     @Test
     void aStoredFileLandsUnderTheUploadRootAndItsRowNamesIt() throws IOException {
         List<String> filePathAtEachSave = new ArrayList<>();
+        List<User> ownerAtEachSave = new ArrayList<>();
         when(repository.save(any(FileMetadata.class))).thenAnswer(invocation -> {
             FileMetadata row = invocation.getArgument(0);
             row.setId(42L);
             filePathAtEachSave.add(row.getFilePath());
+            ownerAtEachSave.add(row.getOwner());
             return row;
         });
 
-        FileMetadata saved = service.saveFile(upload("report.pdf"));
+        FileMetadata saved = service.saveFile(upload("report.pdf"), UPLOADER);
 
         // The stored name carries the id, so the row is saved once to mint it and once to record it.
         assertThat(filePathAtEachSave).containsExactly(null, "42.pdf");
+        // The uploader owns the row from its first save, so no unowned row is ever stored.
+        assertThat(ownerAtEachSave).containsExactly(UPLOADER, UPLOADER);
         assertThat(saved.getFilePath()).isEqualTo("42.pdf");
         assertThat(saved.getFileName()).isEqualTo("report.pdf");
         assertThat(uploadRoot.resolve("42.pdf")).hasContent("content");
@@ -83,7 +90,7 @@ class FileServiceTest {
                 return row;
             });
 
-            FileMetadata saved = service.saveFile(upload(hostile));
+            FileMetadata saved = service.saveFile(upload(hostile), UPLOADER);
 
             assertThat(saved.getFilePath()).isEqualTo("7.jar");
             assertThat(saved.getFileName()).isEqualTo(hostile);
@@ -101,7 +108,7 @@ class FileServiceTest {
             return row;
         });
 
-        assertThat(service.saveFile(upload("report.p d:f")).getFilePath()).isEqualTo("8");
+        assertThat(service.saveFile(upload("report.p d:f"), UPLOADER).getFilePath()).isEqualTo("8");
     }
 
     @Test
@@ -110,7 +117,7 @@ class FileServiceTest {
         when(storageLocationService.getUploadLocation()).thenReturn(blocker.resolve("uploads"));
 
         assertThatExceptionOfType(IOException.class)
-                .isThrownBy(() -> service.saveFile(upload("report.pdf")));
+                .isThrownBy(() -> service.saveFile(upload("report.pdf"), UPLOADER));
         verifyNoInteractions(repository);
     }
 
@@ -124,7 +131,7 @@ class FileServiceTest {
         when(file.getOriginalFilename()).thenReturn("report.pdf");
         when(file.getInputStream()).thenThrow(new IOException("stream closed"));
 
-        assertThatExceptionOfType(IOException.class).isThrownBy(() -> service.saveFile(file));
+        assertThatExceptionOfType(IOException.class).isThrownBy(() -> service.saveFile(file, UPLOADER));
 
         verify(repository).delete(row);
         assertThat(uploadRoot).isEmptyDirectory();
@@ -143,7 +150,7 @@ class FileServiceTest {
         IOException storeFailure = new IOException("stream closed");
         when(file.getInputStream()).thenThrow(storeFailure);
 
-        Throwable thrown = catchThrowable(() -> service.saveFile(file));
+        Throwable thrown = catchThrowable(() -> service.saveFile(file, UPLOADER));
 
         assertThat(thrown).isSameAs(storeFailure);
         assertThat(thrown.getSuppressed()).containsExactly(undoFailure);

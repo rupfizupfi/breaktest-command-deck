@@ -4,6 +4,7 @@ import ch.rupfizupfi.deck.data.FileMetadata;
 import ch.rupfizupfi.deck.data.FileMetadataRepository;
 import ch.rupfizupfi.deck.data.TestResult;
 import ch.rupfizupfi.deck.data.TestResultRepository;
+import ch.rupfizupfi.deck.data.User;
 import ch.rupfizupfi.deck.hilla.crud.CrudRepositoryService;
 import ch.rupfizupfi.deck.hilla.crud.OwnerDataHelper;
 import ch.rupfizupfi.deck.hilla.crud.PageCap;
@@ -22,12 +23,15 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Every entry point resolves ownership through the file's {@link TestResult}; a file with no test
- * result, or one whose result has no owner, is readable by everyone. {@link FileMetadata} is not a
- * {@link ch.rupfizupfi.deck.security.DataWithOwner}, hence the plain base class.
+ * Every entry point applies one rule for non-admins: an attached file takes its {@link TestResult}'s
+ * read scope (its owner or a shared result), an unattached one is its uploader's alone, and an
+ * unattached one without an uploader (a pre-V6 row) is reachable by an ADMIN only. Not a
+ * {@link ch.rupfizupfi.deck.security.DataWithOwner} on purpose: that contract reads owner null as
+ * shared and decides by the row's own owner, and neither holds here, hence the plain base class.
  */
 @BrowserCallable
 @PermitAll
@@ -61,7 +65,8 @@ public class FileMetadataService extends CrudRepositoryService<FileMetadata, Fil
      * owner-scoped {@link TestResultService#get}. {@code filePath} names the bytes {@link #delete}
      * removes, so it is server-owned: an update keeps the stored path and display name, a new row
      * gets none. {@code testResult} is {@code @JsonIgnore}d, so a browser payload never carries it;
-     * an update without one keeps the stored link.
+     * an update without one keeps the stored link. The owner is server-owned too: an update keeps the
+     * stored uploader, a new row gets the caller.
      */
     @Override
     @Nullable
@@ -71,12 +76,14 @@ public class FileMetadataService extends CrudRepositoryService<FileMetadata, Fil
                 validateAccess(stored);
                 value.setFilePath(stored.getFilePath());
                 value.setFileName(stored.getFileName());
+                value.setOwner(stored.getOwner());
                 if (value.getTestResult() == null) {
                     value.setTestResult(stored.getTestResult());
                 }
             });
         } else {
             value.setFilePath(null);
+            value.setOwner(ownerDataHelper.getAuthenticatedUser());
         }
 
         var testResult = value.getTestResult();
@@ -137,6 +144,7 @@ public class FileMetadataService extends CrudRepositoryService<FileMetadata, Fil
 
     /** ANDs the read rule of {@link #validateAccess} onto {@code spec} as a query. */
     private Specification<FileMetadata> readableBy(Specification<FileMetadata> spec) {
+        User caller = ownerDataHelper.getAuthenticatedUser();
         return spec.and((root, query, criteriaBuilder) -> {
             Subquery<Long> subquery = query.subquery(Long.class);
             Root<TestResult> subRoot = subquery.from(TestResult.class);
@@ -144,7 +152,9 @@ public class FileMetadataService extends CrudRepositoryService<FileMetadata, Fil
                     .where(ownerDataHelper.buildOwnerQuery(subRoot, criteriaBuilder));
 
             return criteriaBuilder.or(
-                    criteriaBuilder.isNull(root.get("testResult")),
+                    criteriaBuilder.and(
+                            criteriaBuilder.isNull(root.get("testResult")),
+                            criteriaBuilder.equal(root.get("owner").get("id"), caller.getId())),
                     root.get("testResult").get("id").in(subquery)
             );
         });
@@ -196,10 +206,12 @@ public class FileMetadataService extends CrudRepositoryService<FileMetadata, Fil
             return true;
         }
 
-        if (fileMetadata.getTestResult() == null || fileMetadata.getTestResult().getOwner() == null) {
-            return true;
+        User caller = ownerDataHelper.getAuthenticatedUser();
+        TestResult testResult = fileMetadata.getTestResult();
+        if (testResult == null) {
+            return fileMetadata.getOwner() != null && Objects.equals(fileMetadata.getOwner().getId(), caller.getId());
         }
 
-        return fileMetadata.getTestResult().getOwner().equals(ownerDataHelper.getAuthenticatedUser());
+        return testResult.getOwner() == null || Objects.equals(testResult.getOwner().getId(), caller.getId());
     }
 }

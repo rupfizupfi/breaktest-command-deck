@@ -2,6 +2,7 @@ package ch.rupfizupfi.deck.service;
 
 import ch.rupfizupfi.deck.data.FileMetadata;
 import ch.rupfizupfi.deck.data.FileMetadataRepository;
+import ch.rupfizupfi.deck.data.User;
 import ch.rupfizupfi.deck.filesystem.StorageLocationService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,11 +42,13 @@ public class FileService {
     /**
      * Stores the bytes and returns the row describing them. A row survives only if its bytes do:
      * the first save mints the id {@link #generateFileName} needs, and a failed store removes it
-     * again.
+     * again. {@code uploader} owns the row until it is attached to a test result.
      */
-    public FileMetadata saveFile(MultipartFile file) throws IOException {
+    public FileMetadata saveFile(MultipartFile file, User uploader) throws IOException {
         Path storageLocation = getStorageLocation();
-        FileMetadata savedMetadata = fileMetadataRepository.save(new FileMetadata(file.getOriginalFilename()));
+        FileMetadata metadata = new FileMetadata(file.getOriginalFilename());
+        metadata.setOwner(uploader);
+        FileMetadata savedMetadata = fileMetadataRepository.save(metadata);
 
         try {
             Path targetLocation = resolveWithin(storageLocation, generateFileName(file, savedMetadata));

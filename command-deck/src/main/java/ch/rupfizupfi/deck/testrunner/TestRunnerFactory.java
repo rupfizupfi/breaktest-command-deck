@@ -12,6 +12,7 @@ import ch.rupfizupfi.deck.device.HardwareModeInfo;
 import ch.rupfizupfi.deck.device.loadcell.LoadCellDevice;
 import ch.rupfizupfi.deck.filesystem.CSVStoreService;
 import ch.rupfizupfi.deck.filesystem.StorageLocationService;
+import ch.rupfizupfi.deck.messaging.StompTopicAudience;
 import ch.rupfizupfi.deck.rig.RigLimits;
 import ch.rupfizupfi.deck.testrunner.measure.ForceLimits;
 import ch.rupfizupfi.deck.testrunner.measure.RunEventSink;
@@ -41,7 +42,8 @@ public class TestRunnerFactory {
 
     public TestRunnerThread createTestRunnerThread() {
         return new TestRunnerThread(this, getMotorSafetyController(),
-                applicationContext.getBean(HardwareModeInfo.class));
+                applicationContext.getBean(HardwareModeInfo.class),
+                applicationContext.getBean(StompTopicAudience.class));
     }
 
     /** The bench's line for the test log; empty when nothing needs preparing (real hardware). */

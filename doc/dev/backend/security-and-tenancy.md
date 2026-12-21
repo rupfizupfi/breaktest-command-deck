@@ -120,8 +120,8 @@ admin. The download name travels as an RFC 5987 `filename*` parameter.
 (`FileMetadataRepository.findByFilePath`) and applies the service's read
 rule. No row, a row the caller may not read and a row whose bytes are gone
 all answer 404, so a guessed `<id>.<ext>` discloses nothing. An upload not
-yet attached to a test result stays readable by every logged-in user, as
-everywhere else in that service.
+yet attached to a test result is readable only by its uploader and an ADMIN,
+as everywhere else in that service.
 
 A new endpoint that needs a caller identity belongs on a `@BrowserCallable`
 service, or it needs its own matcher in `SecurityConfiguration`.
@@ -155,7 +155,7 @@ rows are annotation only — see the `/api/**` policy above:
 | Annotation | Where |
 |---|---|
 | `@PermitAll` (any logged-in user) | `ProjectService`, `SampleService`, `TestParameterService`, `TestResultService`, `CustomerService`, `MaterialService`, `GearTypeService`, `GearStandardService`, `FileMetadataService`, plus `TestRunnerService` / `DeviceInfoService` / `SuckService` in command-deck |
-| `@RolesAllowed("ADMIN")` | `UserService`, `SettingService` — the directory settings decide where the server writes, so `save` also refuses an unknown key, a mistyped value, and a relative or `..` path or one inside the working directory, `loader.path` or the classpath |
+| `@RolesAllowed("ADMIN")` | `UserService`, `SettingService` — the directory settings decide where the server writes, so `save` also refuses an unknown key, a mistyped value, and a relative or `..` path or one inside the working directory, `loader.path` or the classpath. Enforced at the `/connect/<service>/<method>` URL itself, not only by the view's `rolesAllowed`: `HillaEndpointRolesTest` posts as a USER (403 from Hilla's access check) and as an ADMIN (admitted) |
 | `@AnonymousAllowed` | `ControllerEndpoint`, `FileEndpoint` (REST controllers under `/api/**`) |
 | `@PermitAll` (REST) | `DownloadResults` (under `/api/**`) |
 
@@ -165,7 +165,7 @@ mechanisms or by none:
 | Service | Mechanism | Scoped operations |
 |---|---|---|
 | `ProjectService`, `TestResultService`, `SampleService`, `TestParameterService`, `CustomerService` | extend `CrudRepositoryServiceForOwnerData` (below) | `get`, `list`, `count`, `exists`, `delete`, `deleteAll`, `save`, `saveAll` |
-| `FileMetadataService` | hand-rolled through the file's `TestResult`, since `FileMetadata` is no `DataWithOwner` | `get`, `list`, `count`, `exists`, `save`, `saveAll`, `delete`, `deleteAll`, `connectToTestResult`, and `findReadable` behind the image endpoint; a file with no result, or one whose result has no owner, is readable by everyone. `filePath` and `fileName` are server-owned: an update keeps the stored ones, a new row gets no path |
+| `FileMetadataService` | hand-rolled — the intended exception, see [Known limits](#known-limits) | `get`, `list`, `count`, `exists`, `save`, `saveAll`, `delete`, `deleteAll`, `connectToTestResult`, and `findReadable` behind the image endpoint. An attached file follows its `TestResult` (its owner, or everyone for a shared result); an unattached one is its uploader's (`owner`, set by `FileEndpoint`'s upload or a new row's `save`); an unattached one with no owner — a pre-`V6` row — is ADMIN-only. `owner`, `filePath` and `fileName` are server-owned: an update keeps the stored ones, a new row gets the caller as owner and no path |
 | `MaterialService`, `GearTypeService`, `GearStandardService` | none — unscoped by design | reference data, shared by every logged-in user |
 
 ### The `@CheckUserCanOnlyAccessOwnData` aspect
@@ -262,8 +262,8 @@ inspect — so collection scoping stays the base class's job.
 
 ### `User`-management privileges
 
-`UserService` is `@RolesAllowed("ROLE_ADMIN")`
-(`cms/.../api/services/UserService.java:12`). It overrides `save(User)` to
+`UserService` is `@RolesAllowed("ADMIN")` — the bare role name; Spring adds
+the `ROLE_` prefix (`cms/.../api/services/UserService.java`). It overrides `save(User)` to
 hash a `newPassword` (transient field on `User`) with bcrypt before delegating
 to the parent CRUD method. The frontend admin view at
 `cms/src/main/frontend/views/admin/user.tsx` is the only UI consumer.
@@ -360,7 +360,15 @@ handshake, ERROR frame on SEND).
 
 ## Known limits
 
-- `FileMetadataService` hand-rolls its scoping through the file's `TestResult` on every entry point
-  ([`hilla-services.md`](hilla-services.md#hilla-service-catalogue)): `FileMetadata` is no
-  `DataWithOwner`, so `CrudRepositoryServiceForOwnerData` cannot carry it. Every other owned service
-  extends that class (OQ-37).
+- `FileMetadataService` is the one owned CRUD service that does **not** extend
+  `CrudRepositoryServiceForOwnerData`, and that is intended (OQ-37, BL-080). It hand-rolls the rule
+  in the table above on every entry point
+  ([`hilla-services.md`](hilla-services.md#hilla-service-catalogue)) because the shared base's rule
+  does not fit a file: there, a row is decided by its own `owner` and a null owner means shared,
+  whereas a file attached to a result is decided by the *result*, and a file with no owner (an
+  upload from before `V6__file_metadata_owner`, whose backfill could only copy a result's owner) is
+  ADMIN-only, not shared. `FileMetadata` therefore records its uploader without implementing
+  `DataWithOwner`. Pinned by `FileMetadataServiceTest` (mocked entry points, plus every CRUD call
+  against the real schema for the uploader, another user and an ADMIN).
+- A file on a shared (owner-null) result is readable — and, through this service, changeable and
+  deletable — by every user, since the read rule also decides writes here.

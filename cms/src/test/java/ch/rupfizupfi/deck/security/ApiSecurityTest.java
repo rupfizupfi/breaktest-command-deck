@@ -38,6 +38,8 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.WebApplicationContext;
 
 import java.io.ByteArrayInputStream;
@@ -45,6 +47,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.StreamSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -96,6 +100,9 @@ class ApiSecurityTest {
 
     @Autowired
     FileMetadataRepository fileMetadataRepository;
+
+    @Autowired
+    PlatformTransactionManager transactionManager;
 
     @MockitoBean
     StorageLocationService storageLocationService;
@@ -167,6 +174,12 @@ class ApiSecurityTest {
 
         assertThat(response.getStatus()).isEqualTo(200);
         assertThat(response.getContentAsString()).contains("\"fileName\":\"x.png\"");
+        Matcher id = Pattern.compile("\"id\":(\\d+)").matcher(response.getContentAsString());
+        assertThat(id.find()).isTrue();
+        // owner is a lazy association, so its username is read inside a transaction.
+        String uploader = new TransactionTemplate(transactionManager).execute(status ->
+                fileMetadataRepository.findById(Long.parseLong(id.group(1))).orElseThrow().getOwner().getUsername());
+        assertThat(uploader).isEqualTo("user");
     }
 
     /** The classic misfire: the unmasked session value is not what the XOR handler decodes. */

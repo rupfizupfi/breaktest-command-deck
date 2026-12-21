@@ -56,6 +56,7 @@ of both modules — and a mismatch fails startup. Entity catalogue:
 | `V2__reference_data.sql` | Reference rows, see [Seed data](#seed-data). |
 | `V3__enum_columns_as_plain_varchar.sql` | Converges databases `ddl-auto` built: drops the frozen enum CHECKs (Postgres) and native `ENUM` columns (H2). No-op after V1. |
 | `V4__customer_owner.sql` | Adds `customer.owner_id` (FK to `application_user`) and backfills it: a customer gets the owner of its projects when every referencing project has the same non-null owner, otherwise null (shared) — as does a customer no project references. Pinned on both databases by `CustomerOwnerMigrationTest`. |
+| `V5__drop_profile_picture.sql` | Drops `application_user.profile_picture`, left on databases `ddl-auto` built by the removed profile-picture feature. No-op after V1. Pinned on both databases by `ProfilePictureDropMigrationTest`. |
 
 * **One script set, two databases.** Scripts must run on PostgreSQL and on H2
   in `MODE=PostgreSQL` (the dev URL). `DATABASE_TO_LOWER` stays off: H2 cannot
@@ -226,6 +227,5 @@ Flyway rebuilds the schema and reference data; `DevUserSeeder` the accounts.
 
 ## Known limits
 
-- Databases that `ddl-auto` built still carry `application_user.profile_picture`, which nothing reads; removing it is a migration (OQ-34).
 - The `deck` service uses the Compose-local `db`, not the cloud Postgres; the bench is what reaches the cloud (OQ-61).
 - A run status still waiting for a dropped link when the deck exits is lost. The next boot marks the row `ABORTED` (`orphan-abort`) only if an earlier status of that run had landed; otherwise the row keeps its status from before the run. The run log keeps the outcome. See [`docker-and-profiles.md`](docker-and-profiles.md#known-limits), which also covers a write hung on a dead socket.

@@ -215,9 +215,18 @@ batch yields no force at all, so a readout keeps its last value.
 ### Why the par block matters
 
 In the sequence diagram above, the WebSocket subscribe and the Hilla
-`start()` call run in parallel. `TestRunnerThread.run` covers that with a
-`Thread.sleep(50)` before doing anything, coupling the RPC to the WebSocket
-lifecycle (OQ-23).
+`start()` call run in parallel, and the client cannot wait for its subscription
+to land: Spring's simple broker answers a `SUBSCRIBE` with no `RECEIPT` (it
+honours a `receipt` header on `DISCONNECT` only), so the client can only know
+the frame was sent. The server waits instead (OQ-23). The STARTING entry action
+in `TestRunnerThread` first holds, at most `LIVE_VIEW_WAIT_MS` (2 s), until
+`StompTopicAudience` (cms `messaging/`) has seen a `SessionSubscribeEvent` for
+`/topic/load-cell`; the program, the devices and the measurement that produces
+the first batch are built only after that. The hardware-mode line is written
+after the wait too, so the log pane sees it. A start with nobody subscribed runs
+once the bound is out and says so in the run log (`no live view subscribed to
+the force feed within 2000 ms, starting anyway`); a Stop during the wait
+interrupts it like any other STARTING step.
 
 ## Where to look in the code
 - `command-deck/src/main/frontend/views/run.tsx`
@@ -232,9 +241,9 @@ lifecycle (OQ-23).
 - `command-deck/src/main/java/.../testrunner/TestRunnerThread.java:23-78`
 - `command-deck/src/main/java/.../testrunner/measure/MeasurementLoop.java`
 - `command-deck/src/main/java/.../device/loadcell/ForceBroadcaster.java:9-25`
-- `cms/src/main/java/.../messaging/WebSocketConfig.java:10-29` and `BrokerInboundGuard.java`
+- `cms/src/main/java/.../messaging/WebSocketConfig.java:10-29`, `BrokerInboundGuard.java` and `StompTopicAudience.java` (who is subscribed to which topic, for the live-view wait)
 - `cms/src/main/java/.../security/SecurityConfiguration.java` (the `/status` handshake rule)
 
 ## Known limits
 
-- The 50 ms sleep in `TestRunnerThread.run()` is a soft race: a cold tab or a loaded CPU takes longer than that to subscribe, and the first measurements are dropped with no indication (OQ-23).
+- Any session's subscription satisfies the live-view wait. `InfoBoard` and the feed-freshness tracker subscribe to `/topic/load-cell` too, so with a second deck tab open the run starts at once and the Run view's own subscription can still land after the first batch. Scoping the wait to the starting operator's sessions (`SimpUserRegistry`) would close that (OQ-23).

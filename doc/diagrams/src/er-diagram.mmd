@@ -1,6 +1,6 @@
 %% ER diagram derived from JPA entities under cms/src/main/java/ch/rupfizupfi/deck/data/
 %% All entities live in :cms; :command-deck has none of its own.
-%% Branch: main @ 2026-08-29
+%% Branch: main @ 2026-11-05
 erDiagram
     USER ||--o{ CUSTOMER      : "owns (nullable)"
     USER ||--o{ PROJECT       : "owns (nullable)"
@@ -19,7 +19,8 @@ erDiagram
 
     SAMPLE         ||--o{ TEST_RESULT : "tested by (required)"
     TEST_PARAMETER ||--o{ TEST_RESULT : "uses (required)"
-    TEST_RESULT    ||--o{ FILE_METADATA : "files (cascade=ALL, orphanRemoval)"
+    TEST_RESULT    ||--o{ FILE_METADATA : "files (cascade=PERSIST+REMOVE, orphanRemoval)"
+    USER           ||--o{ FILE_METADATA : "uploaded (nullable)"
 
     USER {
         Long    id PK
@@ -27,7 +28,6 @@ erDiagram
         string  username
         string  name
         string  hashedPassword
-        bytes   profilePicture
     }
     USER_ROLES {
         Long   user_id FK
@@ -109,6 +109,7 @@ erDiagram
         Long   id PK
         int    version
         Long   testResult_id FK
+        Long   owner_id FK
         string fileName
         string filePath
     }

@@ -5,6 +5,7 @@ import ch.rupfizupfi.deck.data.TestResult;
 import ch.rupfizupfi.deck.data.TestType;
 import ch.rupfizupfi.deck.device.HardwareModeInfo;
 import ch.rupfizupfi.deck.filesystem.CSVStoreService;
+import ch.rupfizupfi.deck.messaging.StompTopicAudience;
 import ch.rupfizupfi.deck.rig.RigLimits;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -18,6 +19,7 @@ import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -36,7 +38,7 @@ import static org.mockito.Mockito.when;
 
 class TestRunnerThreadTest {
 
-    /** Long enough for the runner's own 50 ms startup sleep plus a loaded CI machine. */
+    /** Long enough for a run's startup on a loaded CI machine. */
     private static final long RUN_END_TIMEOUT_MS = 5000;
 
     private TestRunnerFactory testRunnerFactory;
@@ -54,8 +56,15 @@ class TestRunnerThreadTest {
         when(motorSafetyController.safeStop(anyString())).thenReturn(
                 new SafeStopResult(SafeStopResult.Tier.EXISTING_HANDLE, true, true, true, 0, "standstill"));
 
-        runner = new TestRunnerThread(testRunnerFactory, motorSafetyController,
-                new HardwareModeInfo("simulated"));
+        // A run view is already watching, so no test waits out the live-view bound unless it means to.
+        StompTopicAudience audience = new StompTopicAudience();
+        LiveViewSubscriptions.subscribeToForceFeed(audience, "live-view");
+        runner = runnerFor(audience);
+    }
+
+    private TestRunnerThread runnerFor(StompTopicAudience audience) {
+        return new TestRunnerThread(testRunnerFactory, motorSafetyController,
+                new HardwareModeInfo("simulated"), audience);
     }
 
     @AfterEach
@@ -249,8 +258,10 @@ class TestRunnerThreadTest {
     @Timeout(15)
     void aRunThatEndsBeforeStartReturnsLeavesTheBenchFreeForTheNextStart() {
         wireRunScope();
+        StompTopicAudience audience = new StompTopicAudience();
+        LiveViewSubscriptions.subscribeToForceFeed(audience, "live-view");
         runner = new TestRunnerThread(testRunnerFactory, motorSafetyController,
-                new HardwareModeInfo("simulated")) {
+                new HardwareModeInfo("simulated"), audience) {
             @Override
             Thread newRunnerThread(Runnable body) {
                 return new Thread(body, "TestRunnerThread") {
@@ -273,6 +284,86 @@ class TestRunnerThreadTest {
         runner.startThread(next);
         assertThat(runner.isRunning()).isFalse();
         verify(testLogger, times(2)).end();
+    }
+
+    /**
+     * OQ-23: the run view subscribes while its Start is already on the way. The run holds before
+     * anything of the run is built - program, devices, the measurement that produces the first force
+     * batch - until the subscription lands, so a view 500 ms late still gets batch 1.
+     */
+    @Test
+    @Timeout(15)
+    void aStartWaitsForALateLiveViewBeforeAnythingIsMeasured() throws Exception {
+        wireRunScope();
+        StompTopicAudience audience = new StompTopicAudience();
+        runner = runnerFor(audience);
+        runner.liveViewWaitMs = 5000;
+        AtomicLong programAt = recordProgramCreation();
+
+        long startedAt = System.nanoTime();
+        runner.startThread(runnableDestructive());
+        Thread.sleep(500);
+        verify(testRunnerFactory, never()).createProgram(any(), any());
+        verify(testRunnerFactory, never()).deviceService();
+        long subscribedAt = System.nanoTime();
+        LiveViewSubscriptions.subscribeToForceFeed(audience, "late-view");
+        awaitRunEnd();
+
+        assertThat(programAt.get()).as("the program is built after the subscription").isGreaterThan(subscribedAt);
+        assertThat(TimeUnit.NANOSECONDS.toMillis(programAt.get() - startedAt)).isGreaterThanOrEqualTo(500);
+        assertThat(TimeUnit.NANOSECONDS.toMillis(programAt.get() - subscribedAt))
+                .as("released by the subscription, not by the bound").isLessThan(1000);
+        verify(testLogger, never()).log(contains("no live view subscribed"));
+    }
+
+    /** Nobody subscribes (an API start, a closed tab): the run still starts once the bound runs out. */
+    @Test
+    @Timeout(15)
+    void aStartWithNoLiveViewProceedsOnceTheBoundRunsOut() throws Exception {
+        wireRunScope();
+        runner = runnerFor(new StompTopicAudience());
+        runner.liveViewWaitMs = 300;
+        AtomicLong programAt = recordProgramCreation();
+
+        long startedAt = System.nanoTime();
+        runner.startThread(runnableDestructive());
+        long startReturnedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+        awaitRunEnd();
+
+        assertThat(startReturnedMs).as("the request thread never waits").isLessThan(300);
+        long waitedMs = TimeUnit.NANOSECONDS.toMillis(programAt.get() - startedAt);
+        assertThat(waitedMs).isBetween(300L, 2000L);
+        verify(testLogger).log("no live view subscribed to the force feed within 300 ms, starting anyway");
+    }
+
+    /** A Stop pressed while the start waits for a live view ends the run at once, not after the bound. */
+    @Test
+    @Timeout(15)
+    void aStopDuringTheLiveViewWaitAbortsTheRunWithoutWaitingOutTheBound() throws Exception {
+        wireRunScope();
+        runner = runnerFor(new StompTopicAudience());
+        runner.liveViewWaitMs = 10_000;
+
+        runner.startThread(runnableDestructive());
+        Thread runnerThread = (Thread) getField("thread");
+        await(() -> runnerThread.getState() == Thread.State.TIMED_WAITING);
+        long stoppedAt = System.nanoTime();
+        runner.stopThread();
+        awaitRunEnd();
+
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stoppedAt)).isLessThan(5000);
+        assertThat(runner.snapshot().state()).isEqualTo(TestState.ABORTED);
+        verify(testRunnerFactory, never()).createProgram(any(), any());
+    }
+
+    /** Stamps when the runner builds its program, then fails the start so the run ends there. */
+    private AtomicLong recordProgramCreation() {
+        AtomicLong at = new AtomicLong();
+        when(testRunnerFactory.createProgram(any(), any())).thenAnswer(invocation -> {
+            at.set(System.nanoTime());
+            throw new IllegalStateException("the test ends the run here");
+        });
+        return at;
     }
 
     /** The request-thread answers keep their texts; the run loop only acts on what they accepted. */

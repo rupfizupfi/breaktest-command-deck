@@ -18,6 +18,11 @@ public class FileMetadata extends AbstractEntity {
     @JsonIgnore
     private TestResult testResult;
 
+    /** The uploader; server-owned, so a browser payload never sets it. Null only on a pre-V6 row with no owned result to copy one from. */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JsonIgnore
+    private User owner;
+
     public FileMetadata() {
     }
 
@@ -47,5 +52,13 @@ public class FileMetadata extends AbstractEntity {
 
     public void setTestResult(TestResult testResult) {
         this.testResult = testResult;
+    }
+
+    public @Nullable User getOwner() {
+        return owner;
+    }
+
+    public void setOwner(@Nullable User owner) {
+        this.owner = owner;
     }
 }

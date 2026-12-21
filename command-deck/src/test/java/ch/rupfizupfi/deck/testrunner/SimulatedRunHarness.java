@@ -17,6 +17,7 @@ import ch.rupfizupfi.deck.device.simulated.SimulatedBench;
 import ch.rupfizupfi.deck.device.simulated.SimulatedDriveProvider;
 import ch.rupfizupfi.deck.device.simulated.SimulatedFaultSwitches;
 import ch.rupfizupfi.deck.device.simulated.SimulatedLoadCellStreamProvider;
+import ch.rupfizupfi.deck.messaging.StompTopicAudience;
 import ch.rupfizupfi.deck.rig.RigLimits;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.AfterEach;
@@ -169,6 +170,8 @@ abstract class SimulatedRunHarness {
     ObjectMapper objectMapper;
     @Autowired
     StartupRecoveryRunner startupRecovery;
+    @Autowired
+    StompTopicAudience audience;
 
     /** Run-log lines as broadcast on {@code /topic/logs}, for waiting on; the golden reads the file. */
     private final List<String> broadcastLog = new ArrayList<>();
@@ -195,6 +198,8 @@ abstract class SimulatedRunHarness {
         motorSafety.reset();
         BootDeEnergizeGate.resetForTests();
         restoreRecoveryDefaults();
+        // A run view is watching, as on the bench: no start waits out the live-view bound.
+        LiveViewSubscriptions.subscribeToForceFeed(audience, "harness-live-view");
         synchronized (broadcastLog) {
             broadcastLog.clear();
         }
